@@ -1,24 +1,30 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #080b0c;
-  --surface: #101417;
-  --border: #222629;
-  --ink: #f5f5f5;
-  --muted: #8b949e;
-  --accent: #ee6b98;
+  --bg: #0e1114;
+  --surface: #161b20;
+  --surface-soft: #1d232a;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --ink: #f2f4f7;
+  --muted: #8d96a0;
+  --pink: #ee6b98;
+  --cyan: #3eb4d4;
   --ok: #3fb950;
-  --warn: #d29922;
+  --warn: #e3b341;
   --err: #f85149;
 }
 
 html.light {
-  --bg: #eaeae8;
-  --surface: #f6f6f4;
-  --border: #cfcfc9;
-  --ink: #111111;
-  --muted: #5a5d61;
-  --accent: #d14f7e;
+  --bg: #f6f5f2;
+  --surface: #ffffff;
+  --surface-soft: #f0eee9;
+  --border: rgba(22, 24, 29, 0.08);
+  --border-strong: rgba(22, 24, 29, 0.15);
+  --ink: #16181d;
+  --muted: #666c75;
+  --pink: #e05386;
+  --cyan: #2496b5;
   --ok: #1a7f37;
   --warn: #9a6700;
   --err: #cf222e;
@@ -28,8 +34,32 @@ body {
   background-color: var(--bg);
   color: var(--ink);
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  transition: background-color 220ms ease, color 220ms ease;
 }
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@keyframes auraBreath {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.62;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+}
+
+.aura-active {
+  background: conic-gradient(from 120deg, #ee6b98, #3eb4d4, #ee6b98);
+  filter: blur(26px);
+  animation: auraBreath 2.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aura-active {
+    animation: none;
+  }
 }

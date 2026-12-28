@@ -14,7 +14,7 @@ export function getApiConfig(): { baseUrl: string; secret: string } {
   const baseUrl = (
     localStorage.getItem(LS_BASE) ||
     import.meta.env.VITE_API_BASE_URL ||
-    'http://localhost:8080'
+    'http://localhost:8090'
   ).replace(/\/+$/, '');
   const secret =
     localStorage.getItem(LS_SECRET) ||

@@ -1,22 +1,23 @@
-# PiNiance (Pecut Piti)
+# PiNiance (Pecut Piti) v2
 
-Personal, single-user proactive AI assistant combining a 24/7 **Golang Cloud Brain** (`backend/`), a decoupled **Vite + React + TypeScript PWA Dashboard** (`frontend/`), and a local **Windows Laptop Agent** (`agent/`) powered by the deterministic 2D procedural `RadenianceRig` avatar and **Gemini Live (`gemini-live-1`)**.
+Personal, single-user proactive AI assistant combining a 24/7 **Golang Cloud Brain** (`backend/`), a Soft Minimalist **Vite + React + TypeScript PWA Dashboard** (`frontend/`), a native **Tauri v2 Windows Desktop Overlay** (`desktop/`), and a lightweight Python CLI fallback (`agent/`), powered by the deterministic 2D procedural `RadenianceRig` avatar and **Gemini Live (`gemini-live-1`)**.
 
 Full specification: [prd.md](./prd.md)
 
 ---
 
-## Architecture (Decoupled)
+## Architecture (Decoupled v2)
 
 | Module | Stack | Role |
 | :--- | :--- | :--- |
-| `backend/` | Pure Golang 1.24 + `pgx/v5` + Supabase PostgreSQL | 24/7 Cloud Brain: Google Calendar & Gmail OAuth2 watchers, Gemini (`gemini-helium`) urgency classifier & adaptive tone reply drafter, 3-tier escalation state machine, Telegram Bot inline buttons, Twilio Media Streams -> `gemini-live-1` PSTN bridge, ephemeral WebRTC token minting, REST & WebSocket API. |
-| `frontend/` | Vite + React 19 + TypeScript + Tailwind CSS v4 (PWA) | Decoupled dashboard & mobile PWA: live `RadenianceRig` Canvas avatar, Presence (`AWAY`/`OTW`/`HOME`), Kill Switch, Quick Test Item simulator, zero-cost browser WebRTC Live Voice (`gemini-live-1`), and mandatory Gmail Reply Draft confirmation gate. |
-| `agent/` | Python 3.13 (Windows / RTX 2050) | Local daemon: `"Oy PiNiance"` wake word + `Ctrl+Shift+P` fallback hotkey, local `faster-whisper` STT (`Rp0` tokens), Auto-Hide `RadenianceRig` Corner HUD, WebSocket sync with Brain (`OTW -> HOME` auto-open Meet), security boundary guardrails, and Antigravity `ConversationService` bridge. |
+| `backend/` | Pure Golang 1.24 + `pgx/v5` + Supabase PostgreSQL | 24/7 Cloud Brain (default port `8090`): Google Calendar & Gmail OAuth2 watchers, Gemini (`gemini-helium`) urgency classifier & adaptive tone reply drafter, 3-tier escalation state machine, Telegram Bot inline buttons, Twilio Media Streams -> `gemini-live-1` PSTN bridge, ephemeral WebRTC token minting, and `delegate_to_antigravity` policy router. |
+| `frontend/` | Vite + React 19 + TypeScript + Tailwind CSS v4 (PWA) | Soft Minimalist rounded dashboard & mobile PWA: live `RadenianceRig` avatar, Presence (`AWAY`/`OTW`/`HOME`), Kill Switch, persistent audio-only browser WebRTC Live Voice (`gemini-live-1` with **Hold-to-Talk** default + **Hands-Free** toggle), and mandatory Gmail Reply Draft confirmation gate. |
+| `desktop/` | **Tauri v2 (Rust + WebView2 + React + TypeScript)** | Ultra-lightweight Windows desktop companion (~20-40 MB RAM): click-through Sakura Pink (`#EE6B98`) -> Sky Cyan (`#3EB4D4`) ambient screen border glow active ONLY while listening/speaking, Snap-to-Corner (`Alt+Click`) auto-hide `RadenianceRig`, global **Hold-to-Talk** (`Ctrl+Shift+Space`), System Tray menu, and native Rust Antigravity `ConversationService` delegation + security boundaries. |
+| `agent/` | Python 3.13 (Optional CLI/STT fallback) | Lightweight local CLI & optional `faster-whisper` fallback daemon. |
 
 ---
 
-## Quickstart (Local Dev Mode — Zero External Accounts Needed)
+## Quickstart (Local Dev Mode — Port `8090`)
 
 ### 1. Run PiNiance Brain (`backend/`)
 ```powershell
@@ -24,50 +25,56 @@ cd backend
 Copy-Item .env.example .env
 go run ./cmd/brain
 ```
-Without `DATABASE_URL`, the Brain boots in thread-safe **in-memory dev mode** on `http://localhost:8080`.
+Listens on `http://localhost:8090` (avoids Windows `8080` conflicts). Default dev secret is `dev-local-secret` across all modules (rotate before cloud deployment).
 
-### 2. Run PiNiance PWA Dashboard (`frontend/`)
+### 2. Run Soft Minimalist PWA Dashboard (`frontend/`)
 ```powershell
 cd frontend
 Copy-Item .env.example .env
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`. You can add a test Calendar/Gmail item, click `+ SIM TICK` to watch the 3-Tier Escalation ladder and `RadenianceRig` react in real time, and test the Adaptive Draft Reply confirmation gate.
+Open `http://localhost:5173`. Click **Pengaturan** -> **Login Google** to connect Google Calendar & Gmail, or open **Live Voice** to talk directly with PiNiance via persistent audio-only `gemini-live-1` WebRTC.
 
-### 3. Run Windows Laptop Agent (`agent/`)
-```powershell
-cd agent
-Copy-Item .env.example .env
-python -m piniance_agent.main
-```
-- Open the Auto-Hide Corner HUD at `http://127.0.0.1:8765`.
-- Type `"Oy PiNiance, dah nyampe!"` in the console (or install `pip install -r requirements.txt` to enable local GPU `faster-whisper` + `Ctrl+Shift+P` hotkey).
-
----
-
-## Production Setup Checklist (When Ready for 24/7 Cloud)
-
-1. **Supabase PostgreSQL (Free Tier):** Put your Postgres connection URI into `backend/.env` (`DATABASE_URL`). On startup, `backend/internal/db/migrations/001_init.sql` applies automatically (including `bigint identity` PKs, partial indexes, and Row Level Security enabled on all tables).
-2. **Google Cloud OAuth2 (Testing Mode, Free):**
-   - Enable **Google Calendar API** and **Gmail API**.
-   - Configure OAuth Consent Screen in **Testing** mode and add your personal Gmail as a Test User.
-   - Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URL`, then open `http://localhost:8080/auth/google/login` once to persist your refresh token.
-3. **Telegram Bot (Free):** Create a bot via `@BotFather`, set `TELEGRAM_BOT_TOKEN` and your numeric `TELEGRAM_OWNER_CHAT_ID`. Commands: `/status`, `/mute`, `/unmute`, `/home`.
-4. **Gemini API (`gemini-helium` & `gemini-live-1`):** Add `GEMINI_API_KEY` from Google AI Studio to enable AI email triage, adaptive reply drafting, and zero-cost PWA WebRTC Live Voice.
-5. **Twilio Voice (Outbound PSTN Escalation):** Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `USER_PHONE_NUMBER`, and a public HTTPS `PUBLIC_BASE_URL` (VPS/Cloudflare Tunnel). Save your Twilio number in your phone contacts as **PiNiance** (Starred/Favorite) with the `annoyed + anger` avatar so calls ring through Gym DND.
+### 3. Run Native Tauri v2 Desktop Overlay (`desktop/`)
+- **Run compiled release binary directly:**
+  ```powershell
+  .\desktop\src-tauri\target\release\piniance-desktop.exe
+  ```
+- **Or run in Tauri dev mode:**
+  ```powershell
+  cd desktop
+  npm run tauri dev
+  ```
+- **Controls:**
+  - Hold **`Ctrl+Shift+Space`** from anywhere in Windows to light up the pink-cyan edge aura and speak (`Hold-to-Talk`, zero premature cutoffs during `"eeee..."` pauses, auto-suspends with 0 audio tokens when released).
+  - Use the **System Tray icon** to switch between **Hold-to-Talk / Hands-Free**, toggle **Interactive / Click-Through**, or open the PWA Dashboard.
+  - Hold **`Alt + Click`** on the corner character card to snap it to another corner (`Snap-to-Corner`).
 
 ---
 
-## Running Verification Tests
+## Production Setup Checklist (24/7 Cloud Brain)
+
+1. **Supabase PostgreSQL (Free Tier):** Put your Postgres connection URI into `backend/.env` (`DATABASE_URL`). `backend/internal/db/migrations/001_init.sql` applies automatically (`bigint identity` PKs, partial indexes, RLS enabled on all tables).
+2. **Google Cloud OAuth2 (Testing Mode, Free):** Enable Google Calendar API & Gmail API, add your personal Gmail as Test User, set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and visit `http://localhost:8090/auth/google/login` once.
+3. **Telegram Bot (Free):** Set `TELEGRAM_BOT_TOKEN` & `TELEGRAM_OWNER_CHAT_ID`. Commands: `/status`, `/mute`, `/unmute`, `/home`.
+4. **Gemini API (`gemini-helium` & `gemini-live-1`):** Add `GEMINI_API_KEY` from Google AI Studio. `gemini-live-1` stays audio-only (never sees your screen) and delegates heavy laptop/browser work to local Antigravity (`ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN`).
+5. **Twilio Voice (Outbound PSTN Escalation):** Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `USER_PHONE_NUMBER`, and your HTTPS `PUBLIC_BASE_URL`. Save the Twilio number as **PiNiance** (Starred/Favorite) on your phone.
+
+---
+
+## Verification Commands
 
 ```powershell
 # Backend (Go)
-cd backend; go vet ./...; go test -v ./...; go build ./cmd/brain
+cd backend; go vet ./...; go test -v ./...; go build -o bin/piniance-brain.exe ./cmd/brain
 
-# Frontend (TypeScript + Vite)
+# Frontend PWA (TypeScript + Vite)
 cd frontend; npm run build
 
-# Laptop Agent (Python)
+# Desktop Overlay (Tauri v2 / Rust)
+cd desktop; npm run build; cd src-tauri; cargo test; cargo build --release
+
+# Python Agent (Fallback)
 cd agent; python -m unittest discover -s tests -v
 ```

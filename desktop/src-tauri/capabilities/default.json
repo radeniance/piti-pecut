@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for PiNiance click-through overlay and Hold-to-Talk shortcut",
+  "windows": ["overlay"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-ignore-cursor-events",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister"
+  ]
+}

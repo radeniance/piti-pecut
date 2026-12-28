@@ -112,4 +112,27 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 	if homeOut.ActiveMeeting == nil || homeOut.ActiveMeeting.MeetingURL != "https://meet.google.com/erp-meet" {
 		t.Fatalf("expected active_meeting on HOME arrival, got %+v", homeOut)
 	}
+
+	// 6. Live tool delegate_to_antigravity: safe task allowed, destructive task gated
+	safeDel := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "delegate_to_antigravity",
+		"args": map[string]any{"task": "cek modul S4H00 di CeLOE LMS"},
+	})
+	defer safeDel.Body.Close()
+	var safeOut map[string]any
+	_ = json.NewDecoder(safeDel.Body).Decode(&safeOut)
+	if safeOut["status"] != "delegated" {
+		t.Fatalf("expected safe task to be delegated, got %+v", safeOut)
+	}
+
+	dangerDel := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "delegate_to_antigravity",
+		"args": map[string]any{"task": "hapus folder downloads sekarang"},
+	})
+	defer dangerDel.Body.Close()
+	var dangerOut map[string]any
+	_ = json.NewDecoder(dangerDel.Body).Decode(&dangerOut)
+	if dangerOut["status"] != "confirmation_required" {
+		t.Fatalf("expected destructive task to require confirmation, got %+v", dangerOut)
+	}
 }

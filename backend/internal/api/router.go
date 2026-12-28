@@ -544,9 +544,56 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 		s.hub.BroadcastEvent("draft_created", draft)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draft": draft})
 
+	case "delegate_to_antigravity":
+		task, _ := req.Args["task"].(string)
+		task = strings.TrimSpace(task)
+		if task == "" {
+			writeError(w, http.StatusBadRequest, "task is required")
+			return
+		}
+		reqConfirm, _ := req.Args["requires_confirmation"].(bool)
+		confirmed, _ := req.Args["confirmed"].(bool)
+		if !confirmed && (reqConfirm || isDestructiveTask(task)) {
+			_ = s.store.AppendLog(r.Context(), nil, "ANTIGRAVITY_TASK_GATED", map[string]any{"task": task})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                    false,
+				"status":                "confirmation_required",
+				"requires_confirmation": true,
+				"message":               "Destructive or external-send task blocked until Mandor explicitly confirms.",
+				"task":                  task,
+			})
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "ANTIGRAVITY_TASK_DELEGATED", map[string]any{"task": task})
+		s.hub.BroadcastEvent("delegate_antigravity", map[string]any{
+			"task":      task,
+			"confirmed": confirmed,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "delegated",
+			"task":    task,
+			"message": "Task dispatched to local Antigravity companion.",
+		})
+
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported tool name")
 	}
+}
+
+func isDestructiveTask(task string) bool {
+	lower := strings.ToLower(task)
+	gated := []string{
+		"hapus ", "delete ", "rm ", "remove ", "format ", "wipe ", "overwrite ", "timpa ",
+		"shutdown", "restart", "reboot", "matikan laptop", "matikan pc",
+		"kirim email", "send email", "kirim wa", "send whatsapp",
+	}
+	for _, kw := range gated {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) requireSecret(next http.Handler) http.Handler {

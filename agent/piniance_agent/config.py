@@ -45,7 +45,7 @@ def _load_dotenv(path: Path) -> None:
 def load_config(env_path: str = ".env") -> AgentConfig:
     _load_dotenv(Path(env_path))
     return AgentConfig(
-        brain_base_url=os.environ.get("BRAIN_BASE_URL", "http://localhost:8080").rstrip("/"),
+        brain_base_url=os.environ.get("BRAIN_BASE_URL", "http://localhost:8090").rstrip("/"),
         brain_api_secret=os.environ.get("BRAIN_API_SECRET", "dev-local-secret"),
         wake_phrase=os.environ.get("WAKE_PHRASE", "oy piniance").lower(),
         hotkey=os.environ.get("HOTKEY", "ctrl+shift+p"),

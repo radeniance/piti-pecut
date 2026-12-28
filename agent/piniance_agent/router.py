@@ -81,6 +81,11 @@ class CommandRouter:
                     tool_trace=f'AUTO-ALLOWED: open_url("{url}")',
                     opened_url=url,
                 )
+        if etype == "delegate_antigravity":
+            task = str(payload.get("task", "")).strip()
+            confirmed = bool(payload.get("confirmed", False))
+            if task:
+                return self.route(task, confirmed=confirmed)
         return None
 
     def _handle_arrived_home(self) -> DispatchResult:

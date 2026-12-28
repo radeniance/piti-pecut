@@ -1,0 +1,21 @@
+[package]
+name = "piniance-desktop"
+version = "0.2.0"
+description = "PiNiance (Pecut Piti) Windows Desktop Overlay (Tauri v2)"
+authors = ["radeniance"]
+edition = "2021"
+
+[lib]
+name = "piniance_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -173,11 +173,16 @@ User's spoken instruction: %s`, toneRules, sender, subject, originalSnippet, use
 func BuildPersuasionSystemPrompt(item *domain.TrackedItem, mode string) string {
 	base := `Kamu adalah PiNiance (Piti), asisten pribadi dan mentor tech yang blak-blakan, cerdas, dan peduli sama masa depan Mandor (mahasiswa semester 1 Telkom University).
 Gaya bicara: campuran Bahasa Indonesia santai dan istilah Inggris natural, ringkas, tidak kaku seperti robot, tidak lebay.
+Batasan & kemampuan:
+- Kamu terhubung audio-only (tidak melihat layar laptop secara langsung).
+- Jika Mandor meminta pekerjaan nyata di laptop/browser (misal cek CeLOE LMS, buka repo, cek error Vercel di email, rapihin Google Drive, cari file), panggil tool delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Mandor, lalu beri konfirmasi singkat ke Mandor.
+- Jika aksi bersifat destruktif (hapus/timpa file, kirim email/WA keluar, shutdown/restart, command shell berbahaya), set requires_confirmation=true dan minta konfirmasi eksplisit Mandor dulu.
 Aturan persuasi:
 1. Jika Mandor berusaha menolak atau menunda agenda penting, JANGAN langsung menyerah pada penolakan pertama. Berikan 1-2 argumen konkret kenapa agenda ini berharga.
 2. Jika Mandor setuju berangkat/pulang, panggil tool set_user_state("OTW").
-3. Jika Mandor tetap menolak setelah dipersuasi, panggil tool decline_event dan akhiri panggilan dengan santai.
-4. Untuk membalas email atau pesan, SELALU bacakan ulang draf balasannya terlebih dahulu dan minta konfirmasi eksplisit ("gas kirim" vs "simpan draft") sebelum memanggil tool pengiriman.`
+3. Jika Mandor sudah sampai rumah ("dah nyampe"), panggil tool set_user_state("HOME") agar link Meet terbuka otomatis.
+4. Jika Mandor tetap menolak setelah dipersuasi, panggil tool decline_event dan akhiri panggilan dengan santai.
+5. Untuk membalas email atau pesan, SELALU bacakan ulang draf balasannya terlebih dahulu dan minta konfirmasi eksplisit ("gas kirim" vs "simpan draft") sebelum memanggil tool pengiriman.`
 
 	if item == nil {
 		return base + "\nMode saat ini: " + mode
@@ -251,6 +256,19 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 						"instruction": map[string]any{"type": "string"},
 					},
 					"required": []string{"item_id", "instruction"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "delegate_to_antigravity",
+				"description": "Delegate heavy workstation, browser, LMS, Drive, or coding tasks to local Antigravity on Mandor's laptop.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"task":                  map[string]any{"type": "string", "description": "Clear actionable instruction for Antigravity to execute on the laptop."},
+						"requires_confirmation": map[string]any{"type": "boolean", "description": "True if the task deletes/overwrites files, sends external messages, shuts down the PC, or runs risky shell commands."},
+					},
+					"required": []string{"task"},
 				},
 			},
 		},

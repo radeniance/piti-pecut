@@ -54,7 +54,7 @@ func Load(envFile string) (*Config, error) {
 		return nil, fmt.Errorf("invalid TELEGRAM_OWNER_CHAT_ID: %w", err)
 	}
 
-	port := envOr("PORT", "8080")
+	port := envOr("PORT", "8090")
 	publicBase := strings.TrimRight(envOr("PUBLIC_BASE_URL", "http://localhost:"+port), "/")
 
 	cfg := &Config{

@@ -14,6 +14,7 @@ declare global {
 interface Props {
   mood: AvatarMood;
   speaking?: boolean;
+  auraActive?: boolean;
   framing?: 'full' | 'waistUp' | 'bust';
   width?: number;
   height?: number;
@@ -35,9 +36,10 @@ const MOOD_PRESETS: Record<
 export function RadenianceAvatar({
   mood,
   speaking = false,
+  auraActive = false,
   framing = 'full',
-  width = 300,
-  height = 280,
+  width = 280,
+  height = 260,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const moodRef = useRef(mood);
@@ -52,38 +54,14 @@ export function RadenianceAvatar({
       if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          const border = getComputedStyle(document.documentElement)
-            .getPropertyValue('--border')
-            .trim() || '#222629';
-
           ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-          // Technical Monolith subtle CAD reference grid
-          ctx.save();
-          ctx.strokeStyle = border;
-          ctx.lineWidth = 1;
-          ctx.globalAlpha = 0.4;
-          for (let gx = 24; gx < canvas.width; gx += 24) {
-            ctx.beginPath();
-            ctx.moveTo(gx, 0);
-            ctx.lineTo(gx, canvas.height);
-            ctx.stroke();
-          }
-          for (let gy = 24; gy < canvas.height; gy += 24) {
-            ctx.beginPath();
-            ctx.moveTo(0, gy);
-            ctx.lineTo(canvas.width, gy);
-            ctx.stroke();
-          }
-          ctx.restore();
-
           if (window.RadenianceRig) {
             const preset = MOOD_PRESETS[moodRef.current];
             const isTalking = speakingRef.current || moodRef.current === 'speaking';
             window.RadenianceRig.draw(ctx, {
               x: canvas.width / 2,
               y: framing === 'bust' ? canvas.height - 4 : canvas.height - 16,
-              scale: framing === 'bust' ? 0.65 : 0.74,
+              scale: framing === 'bust' ? 0.66 : 0.72,
               t: ms / 1000,
               framing,
               expression: preset.expression,
@@ -105,11 +83,18 @@ export function RadenianceAvatar({
   }, [framing]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      width={width}
-      height={height}
-      className="w-full max-w-[300px] h-auto block mx-auto"
-    />
+    <div className="relative flex items-center justify-center py-2">
+      <div
+        className={`pointer-events-none absolute w-48 h-48 rounded-full transition-opacity duration-500 ${
+          auraActive ? 'aura-active opacity-80' : 'opacity-0'
+        }`}
+      />
+      <canvas
+        ref={canvasRef}
+        width={width}
+        height={height}
+        className="relative z-10 w-full max-w-[260px] h-auto block mx-auto"
+      />
+    </div>
   );
 }
