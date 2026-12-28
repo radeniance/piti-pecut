@@ -1,0 +1,601 @@
+package api
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/radeniance/piti-pecut/backend/internal/ai"
+	"github.com/radeniance/piti-pecut/backend/internal/config"
+	"github.com/radeniance/piti-pecut/backend/internal/db"
+	"github.com/radeniance/piti-pecut/backend/internal/domain"
+	"github.com/radeniance/piti-pecut/backend/internal/escalation"
+	"github.com/radeniance/piti-pecut/backend/internal/googleauth"
+	"github.com/radeniance/piti-pecut/backend/internal/voice"
+	"github.com/radeniance/piti-pecut/backend/internal/watcher"
+)
+
+// Server wires all HTTP REST, OAuth2, Webhook, and WebSocket endpoints for PiNiance Brain.
+type Server struct {
+	cfg        *config.Config
+	store      db.Store
+	authMgr    *googleauth.Manager
+	aiSvc      *ai.Service
+	gmail      *watcher.GmailWatcher
+	engine     *escalation.Engine
+	twilio     *voice.TwilioService
+	hub        *Hub
+	logger     *slog.Logger
+	oauthMu    sync.Mutex
+	oauthState string
+}
+
+func NewServer(
+	cfg *config.Config,
+	store db.Store,
+	authMgr *googleauth.Manager,
+	aiSvc *ai.Service,
+	gmail *watcher.GmailWatcher,
+	engine *escalation.Engine,
+	twilio *voice.TwilioService,
+	hub *Hub,
+	logger *slog.Logger,
+) *Server {
+	return &Server{
+		cfg:     cfg,
+		store:   store,
+		authMgr: authMgr,
+		aiSvc:   aiSvc,
+		gmail:   gmail,
+		engine:  engine,
+		twilio:  twilio,
+		hub:     hub,
+		logger:  logger,
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public health & OAuth endpoints
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /auth/google/login", s.handleGoogleLogin)
+	mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
+
+	// Twilio webhooks & media stream
+	if s.twilio != nil {
+		mux.HandleFunc("POST /webhooks/twilio/twiml", s.twilio.HandleTwiML)
+		mux.HandleFunc("POST /webhooks/twilio/status", s.twilio.HandleStatusWebhook)
+		mux.HandleFunc("GET /ws/twilio/media", s.twilio.HandleMediaStream)
+	}
+
+	// Protected API & WebSocket endpoints (for PWA & Laptop Agent)
+	mux.Handle("GET /ws", s.requireSecret(http.HandlerFunc(s.hub.ServeWS)))
+	mux.Handle("GET /api/state", s.requireSecret(http.HandlerFunc(s.handleGetState)))
+	mux.Handle("POST /api/presence", s.requireSecret(http.HandlerFunc(s.handleSetPresence)))
+	mux.Handle("POST /api/mute", s.requireSecret(http.HandlerFunc(s.handleSetMute)))
+	mux.Handle("POST /api/quiet-hours", s.requireSecret(http.HandlerFunc(s.handleSetQuietHours)))
+	mux.Handle("GET /api/items", s.requireSecret(http.HandlerFunc(s.handleListItems)))
+	mux.Handle("POST /api/items", s.requireSecret(http.HandlerFunc(s.handleCreateItem)))
+	mux.Handle("POST /api/items/{id}/action", s.requireSecret(http.HandlerFunc(s.handleItemAction)))
+	mux.Handle("POST /api/items/{id}/simulate-tick", s.requireSecret(http.HandlerFunc(s.handleSimulateTick)))
+	mux.Handle("POST /api/drafts", s.requireSecret(http.HandlerFunc(s.handleCreateDraft)))
+	mux.Handle("POST /api/drafts/{id}/confirm", s.requireSecret(http.HandlerFunc(s.handleConfirmDraft)))
+	mux.Handle("POST /api/live/session", s.requireSecret(http.HandlerFunc(s.handleCreateLiveSession)))
+	mux.Handle("POST /api/live/tool-call", s.requireSecret(http.HandlerFunc(s.handleLiveToolCall)))
+
+	return s.corsMiddleware(mux)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"service": "piniance-brain",
+		"time":    time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.authMgr.Enabled() {
+		writeError(w, http.StatusBadRequest, "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not configured")
+		return
+	}
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	state := hex.EncodeToString(buf)
+
+	s.oauthMu.Lock()
+	s.oauthState = state
+	s.oauthMu.Unlock()
+
+	http.Redirect(w, r, s.authMgr.AuthURL(state), http.StatusTemporaryRedirect)
+}
+
+func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	s.oauthMu.Lock()
+	expected := s.oauthState
+	s.oauthMu.Unlock()
+
+	if expected == "" || r.URL.Query().Get("state") != expected {
+		writeError(w, http.StatusBadRequest, "invalid oauth state")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		writeError(w, http.StatusBadRequest, "missing authorization code")
+		return
+	}
+	if err := s.authMgr.ExchangeAndSave(r.Context(), code); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.AppendLog(r.Context(), nil, "GOOGLE_OAUTH_CONNECTED", map[string]any{})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connected": true,
+		"message":   "Google Calendar & Gmail connected to PiNiance Brain! You may close this tab.",
+	})
+}
+
+func (s *Server) handleGetState(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	items, _ := s.store.ListTrackedItems(r.Context(), 50)
+	drafts, _ := s.store.ListDraftReplies(r.Context(), 20)
+	logs, _ := s.store.ListLogs(r.Context(), 40)
+	tok, _ := s.store.GetOAuthToken(r.Context(), googleauth.ProviderGoogle)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":         settings,
+		"google_connected": tok != nil,
+		"telegram_enabled": s.cfg.HasTelegram(),
+		"twilio_enabled":   s.cfg.HasTwilio(),
+		"gemini_enabled":   s.cfg.GeminiAPIKey != "",
+		"items":            nonNilSlice(items),
+		"drafts":           nonNilSlice(drafts),
+		"logs":             nonNilSlice(logs),
+	})
+}
+
+func (s *Server) handleSetPresence(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		State domain.PresenceState `json:"state"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+
+	switch req.State {
+	case domain.PresenceAway, domain.PresenceOTW:
+		settings, err := s.store.UpdatePresence(r.Context(), req.State)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "PRESENCE_UPDATED", map[string]any{"state": req.State})
+		s.hub.BroadcastEvent("settings_updated", settings)
+		writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+
+	case domain.PresenceHome:
+		meeting, err := s.engine.HandleUserArrivedHome(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		settings, _ := s.store.GetSettings(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"settings":       settings,
+			"active_meeting": meeting,
+		})
+
+	default:
+		writeError(w, http.StatusBadRequest, "state must be AWAY, OTW, or HOME")
+	}
+}
+
+func (s *Server) handleSetMute(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IsMuted bool `json:"is_muted"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	settings, err := s.store.SetMuted(r.Context(), req.IsMuted)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	action := "KILL_SWITCH_ARMED"
+	if req.IsMuted {
+		action = "KILL_SWITCH_MUTED"
+	}
+	_ = s.store.AppendLog(r.Context(), nil, action, map[string]any{"via": "api"})
+	s.hub.BroadcastEvent("settings_updated", settings)
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (s *Server) handleSetQuietHours(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Start string `json:"start"`
+		End   string `json:"end"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	settings, err := s.store.SetQuietHours(r.Context(), req.Start, req.End)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.BroadcastEvent("settings_updated", settings)
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListTrackedItems(r.Context(), 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(items)})
+}
+
+func (s *Server) handleCreateItem(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Source      domain.ItemSource     `json:"source"`
+		Title       string                `json:"title"`
+		Summary     string                `json:"summary"`
+		MeetingURL  string                `json:"meeting_url"`
+		SenderEmail string                `json:"sender_email"`
+		Tier        domain.EscalationTier `json:"tier"`
+		IsEmergency bool                  `json:"is_emergency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if req.Source == "" {
+		req.Source = domain.SourceCalendar
+	}
+	if req.Tier < 1 || req.Tier > 3 {
+		req.Tier = domain.Tier1Scheduled
+	}
+
+	evTime := time.Now().Add(65 * time.Minute)
+	item := domain.TrackedItem{
+		Source:      req.Source,
+		ExternalID:  "manual:" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		Title:       req.Title,
+		Summary:     req.Summary,
+		MeetingURL:  req.MeetingURL,
+		SenderEmail: req.SenderEmail,
+		EventTime:   &evTime,
+		Tier:        req.Tier,
+		IsEmergency: req.IsEmergency,
+		Status:      domain.StatusPending,
+		NextNotifAt: time.Now(),
+	}
+	saved, _, err := s.store.UpsertTrackedItem(r.Context(), item)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	id := saved.ID
+	_ = s.store.AppendLog(r.Context(), &id, "MANUAL_ITEM_CREATED", map[string]any{"title": saved.Title, "tier": saved.Tier})
+	s.hub.BroadcastEvent("item_updated", saved)
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleItemAction(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid item id")
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	item, err := s.engine.HandleUserAction(r.Context(), id, req.Action, time.Now())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+// handleSimulateTick forces an item to become immediately due and processes one escalation step.
+func (s *Server) handleSimulateTick(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid item id")
+		return
+	}
+	item, err := s.store.GetTrackedItem(r.Context(), id)
+	if err != nil || item == nil {
+		writeError(w, http.StatusNotFound, "item not found")
+		return
+	}
+	item.NextNotifAt = time.Now().Add(-1 * time.Second)
+	_ = s.store.UpdateTrackedItem(r.Context(), *item)
+
+	if _, err := s.engine.ProcessDue(r.Context(), time.Now()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetTrackedItem(r.Context(), id)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TrackedItemID int64  `json:"tracked_item_id"`
+		Instruction   string `json:"instruction"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Instruction) == "" {
+		writeError(w, http.StatusBadRequest, "tracked_item_id and instruction are required")
+		return
+	}
+	item, err := s.store.GetTrackedItem(r.Context(), req.TrackedItemID)
+	if err != nil || item == nil {
+		writeError(w, http.StatusNotFound, "tracked item not found")
+		return
+	}
+
+	tone, body, _ := s.aiSvc.DraftAdaptiveReply(r.Context(), item.SenderEmail, item.Title, item.Summary, req.Instruction)
+	draft, err := s.store.CreateDraftReply(r.Context(), domain.DraftReply{
+		TrackedItemID:   item.ID,
+		Channel:         domain.SourceGmail,
+		RecipientEmail:  item.SenderEmail,
+		Subject:         item.Title,
+		ThreadID:        item.ThreadID,
+		Tone:            tone,
+		UserInstruction: req.Instruction,
+		DraftBody:       body,
+		Status:          domain.DraftPendingConfirm,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	id := item.ID
+	_ = s.store.AppendLog(r.Context(), &id, "DRAFT_CREATED_AWAITING_CONFIRM", map[string]any{
+		"draft_id": draft.ID,
+		"tone":     draft.Tone,
+	})
+	s.hub.BroadcastEvent("draft_created", draft)
+	writeJSON(w, http.StatusCreated, draft)
+}
+
+// handleConfirmDraft enforces the mandatory explicit confirmation gate before Gmail send.
+func (s *Server) handleConfirmDraft(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid draft id")
+		return
+	}
+	var req struct {
+		Action    string `json:"action"` // send | save_draft | discard
+		DraftBody string `json:"draft_body,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+
+	draft, err := s.store.GetDraftReply(r.Context(), id)
+	if err != nil || draft == nil {
+		writeError(w, http.StatusNotFound, "draft not found")
+		return
+	}
+	if strings.TrimSpace(req.DraftBody) != "" {
+		draft.DraftBody = req.DraftBody
+	}
+
+	switch strings.ToLower(req.Action) {
+	case "send":
+		if s.gmail != nil && s.authMgr.Enabled() {
+			sentID, err := s.gmail.SendConfirmedReply(r.Context(), *draft)
+			if err != nil {
+				writeError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			draft.ExternalDraftID = sentID
+		} else {
+			draft.ExternalDraftID = "dev-simulated-sent"
+		}
+		draft.Status = domain.DraftSent
+
+	case "save_draft":
+		if s.gmail != nil && s.authMgr.Enabled() {
+			draftID, err := s.gmail.SaveGmailDraft(r.Context(), *draft)
+			if err != nil {
+				writeError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			draft.ExternalDraftID = draftID
+		} else {
+			draft.ExternalDraftID = "dev-simulated-draft"
+		}
+		draft.Status = domain.DraftSavedGmail
+
+	case "discard":
+		draft.Status = domain.DraftDiscarded
+
+	default:
+		writeError(w, http.StatusBadRequest, "action must be send, save_draft, or discard")
+		return
+	}
+
+	if err := s.store.UpdateDraftReply(r.Context(), *draft); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	itemID := draft.TrackedItemID
+	_ = s.store.AppendLog(r.Context(), &itemID, "DRAFT_"+string(draft.Status), map[string]any{
+		"draft_id": draft.ID,
+		"external": draft.ExternalDraftID,
+	})
+	s.hub.BroadcastEvent("draft_updated", draft)
+	writeJSON(w, http.StatusOK, draft)
+}
+
+func (s *Server) handleCreateLiveSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ItemID int64  `json:"item_id"`
+		Mode   string `json:"mode"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Mode == "" {
+		req.Mode = "pwa_webrtc_voice"
+	}
+
+	var item *domain.TrackedItem
+	if req.ItemID > 0 {
+		item, _ = s.store.GetTrackedItem(r.Context(), req.ItemID)
+	}
+
+	creds, err := s.aiSvc.CreateLiveWebRTCSession(r.Context(), item, req.Mode)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, creds)
+}
+
+func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string         `json:"name"`
+		Args map[string]any `json:"args"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+
+	switch req.Name {
+	case "set_user_state":
+		stStr, _ := req.Args["state"].(string)
+		st := domain.PresenceState(strings.ToUpper(stStr))
+		if st == domain.PresenceHome {
+			meeting, err := s.engine.HandleUserArrivedHome(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "HOME", "active_meeting": meeting})
+			return
+		}
+		if idFloat, ok := req.Args["item_id"].(float64); ok && int64(idFloat) > 0 && st == domain.PresenceOTW {
+			item, err := s.engine.HandleUserAction(r.Context(), int64(idFloat), "otw", time.Now())
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "OTW", "item": item})
+			return
+		}
+		settings, err := s.store.UpdatePresence(r.Context(), st)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.hub.BroadcastEvent("settings_updated", settings)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": settings})
+
+	case "draft_email_reply":
+		idFloat, _ := req.Args["item_id"].(float64)
+		instruction, _ := req.Args["instruction"].(string)
+		item, err := s.store.GetTrackedItem(r.Context(), int64(idFloat))
+		if err != nil || item == nil {
+			writeError(w, http.StatusNotFound, "tracked item not found")
+			return
+		}
+		tone, body, _ := s.aiSvc.DraftAdaptiveReply(r.Context(), item.SenderEmail, item.Title, item.Summary, instruction)
+		draft, err := s.store.CreateDraftReply(r.Context(), domain.DraftReply{
+			TrackedItemID:   item.ID,
+			Channel:         domain.SourceGmail,
+			RecipientEmail:  item.SenderEmail,
+			Subject:         item.Title,
+			ThreadID:        item.ThreadID,
+			Tone:            tone,
+			UserInstruction: instruction,
+			DraftBody:       body,
+			Status:          domain.DraftPendingConfirm,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.hub.BroadcastEvent("draft_created", draft)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draft": draft})
+
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported tool name")
+	}
+}
+
+func (s *Server) requireSecret(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.APISecret == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		provided := r.Header.Get("X-PiNiance-Secret")
+		if provided == "" {
+			provided = r.URL.Query().Get("secret")
+		}
+		if provided != s.cfg.APISecret {
+			writeError(w, http.StatusUnauthorized, "unauthorized: invalid X-PiNiance-Secret")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && (origin == s.cfg.FrontendOrigin || strings.HasPrefix(origin, "http://localhost:")) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-PiNiance-Secret")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	return in
+}

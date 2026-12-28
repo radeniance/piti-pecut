@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PiNiance Auto-Hide Corner HUD</title>
+  <script src="/radeniance-rig.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #080B0C;
+      color: #F5F5F5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      min-height: 100vh;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      padding: 16px;
+    }
+    .hud-card {
+      width: 360px;
+      border: 1px solid #EE6B98;
+      background: #101417;
+      padding: 12px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+    }
+    .hud-card.hidden {
+      transform: translateY(20px);
+      opacity: 0.15;
+    }
+    canvas {
+      border: 1px solid #222629;
+      background: #080B0C;
+      flex-shrink: 0;
+    }
+    .meta { flex: 1; min-width: 0; }
+    .phase { font-size: 12px; color: #EE6B98; font-weight: 700; margin-bottom: 4px; }
+    .msg { font-size: 12px; line-height: 1.4; font-family: system-ui, sans-serif; margin-bottom: 6px; }
+    .trace { font-size: 11px; color: #8B949E; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  </style>
+</head>
+<body>
+  <div id="hud" class="hud-card hidden">
+    <canvas id="avatar" width="96" height="96"></canvas>
+    <div class="meta">
+      <div id="phase" class="phase">STANDBY</div>
+      <div id="msg" class="msg">Waiting for "Oy PiNiance" or Ctrl+Shift+P...</div>
+      <div id="trace" class="trace">System Tray Idle</div>
+    </div>
+  </div>
+  <script>
+    const hud = document.getElementById('hud');
+    const phaseEl = document.getElementById('phase');
+    const msgEl = document.getElementById('msg');
+    const traceEl = document.getElementById('trace');
+    const canvas = document.getElementById('avatar');
+    const ctx = canvas.getContext('2d');
+
+    let current = { expression: 'neutral', pose: 'idle', motion: 'idle', fx: 'none', speaking: false };
+    let hideTimer = null;
+
+    const es = new EventSource('/events');
+    es.onmessage = (ev) => {
+      const data = JSON.parse(ev.data);
+      phaseEl.textContent = data.phase || 'STANDBY';
+      msgEl.textContent = data.message || '';
+      traceEl.textContent = data.tool_trace || '';
+      hud.classList.toggle('hidden', !data.visible);
+
+      const p = (data.phase || '').toUpperCase();
+      if (p.includes('CONFIRM')) {
+        current = { expression: 'surprised', pose: 'pointUp', motion: 'talk', fx: 'exclaim', speaking: true };
+      } else if (p.includes('THINK')) {
+        current = { expression: 'thinking', pose: 'chinThink', motion: 'idle', fx: 'question', speaking: false };
+      } else if (p.includes('SPEAK')) {
+        current = { expression: 'happy', pose: 'present', motion: 'talk', fx: 'sparkle', speaking: true };
+      } else {
+        current = { expression: 'happy', pose: 'wave', motion: 'idle', fx: 'none', speaking: false };
+      }
+
+      clearTimeout(hideTimer);
+      if (data.visible) {
+        hideTimer = setTimeout(() => {
+          current.speaking = false;
+          hud.classList.add('hidden');
+        }, 7000);
+      }
+    };
+
+    function loop(ms) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (window.RadenianceRig) {
+        window.RadenianceRig.draw(ctx, {
+          x: 48,
+          y: 94,
+          scale: 0.56,
+          t: ms / 1000,
+          framing: 'bust',
+          expression: current.expression,
+          pose: current.pose,
+          motion: current.motion,
+          blink: 'auto',
+          speaking: current.speaking,
+          fx: current.fx,
+          shadow: false,
+        });
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
