@@ -4,7 +4,7 @@ use std::process::Command;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Emitter, Manager, WebviewWindow,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -52,11 +52,49 @@ pub fn is_safe_meeting_url(url: &str) -> bool {
         || trimmed.starts_with("https://zoom.us/")
 }
 
+/// Fits the transparent overlay exactly to the primary monitor without using Win32 maximized state
+/// (which conflicts with transparent click-through layered windows on Windows 11).
+fn fit_overlay_to_monitor(win: &WebviewWindow) {
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+    }
+}
+
+fn show_overlay_window(win: &WebviewWindow, click_through: bool) {
+    fit_overlay_to_monitor(win);
+    let _ = win.set_ignore_cursor_events(click_through);
+    let _ = win.set_focusable(!click_through);
+    let _ = win.show();
+    // Re-apply cursor passthrough after show() so WebView2's child HWND honors it reliably on Windows 11.
+    let _ = win.set_ignore_cursor_events(click_through);
+}
+
+fn hide_overlay_window(win: &WebviewWindow) {
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.hide();
+}
+
 #[tauri::command]
 fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
+    window.set_focusable(!ignore).map_err(|e| e.to_string())?;
     window
         .set_ignore_cursor_events(ignore)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn show_overlay(window: WebviewWindow, click_through: bool) -> Result<(), String> {
+    show_overlay_window(&window, click_through);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_overlay(window: WebviewWindow) -> Result<(), String> {
+    hide_overlay_window(&window);
+    Ok(())
 }
 
 #[tauri::command]
@@ -150,7 +188,13 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     let state = match event.state() {
-                        ShortcutState::Pressed => "pressed",
+                        ShortcutState::Pressed => {
+                            // Reveal transparent click-through overlay immediately on Hold-to-Talk press
+                            if let Some(win) = app.get_webview_window("overlay") {
+                                show_overlay_window(&win, true);
+                            }
+                            "pressed"
+                        }
                         ShortcutState::Released => "released",
                     };
                     let _ = app.emit(
@@ -161,9 +205,10 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            // Start overlay click-through by default so it never blocks work behind it
+            // Keep overlay strictly hidden & click-through on launch so desktop is never blocked!
             if let Some(win) = app.get_webview_window("overlay") {
-                let _ = win.set_ignore_cursor_events(true);
+                fit_overlay_to_monitor(&win);
+                hide_overlay_window(&win);
             }
 
             // Register Global Hold-to-Talk Shortcut: Ctrl+Shift+Space
@@ -171,11 +216,23 @@ pub fn run() {
             let _ = app.global_shortcut().register(ptt_shortcut);
 
             // Build System Tray menu
-            let toggle_interactive = MenuItem::with_id(app, "toggle_interactive", "Toggle Interactive / Click-Through", true, None::<&str>)?;
+            let preview_overlay = MenuItem::with_id(app, "preview_overlay", "Show Overlay (Click-Through)", true, None::<&str>)?;
+            let toggle_interactive = MenuItem::with_id(app, "toggle_interactive", "Show Overlay (Interactive)", true, None::<&str>)?;
+            let hide_item = MenuItem::with_id(app, "hide_overlay", "Hide Overlay", true, None::<&str>)?;
             let toggle_mode = MenuItem::with_id(app, "toggle_mode", "Switch Hold-to-Talk / Hands-Free", true, None::<&str>)?;
             let open_dashboard = MenuItem::with_id(app, "open_dashboard", "Open PiNiance PWA Dashboard", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit PiNiance Overlay", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_interactive, &toggle_mode, &open_dashboard, &quit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &preview_overlay,
+                    &toggle_interactive,
+                    &hide_item,
+                    &toggle_mode,
+                    &open_dashboard,
+                    &quit,
+                ],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::new().menu(&menu);
             if let Some(icon) = app.default_window_icon() {
@@ -183,8 +240,23 @@ pub fn run() {
             }
             tray_builder
                 .on_menu_event(|app, event| match event.id.as_ref() {
+                    "preview_overlay" => {
+                        if let Some(win) = app.get_webview_window("overlay") {
+                            show_overlay_window(&win, true);
+                        }
+                        let _ = app.emit("piniance-tray", serde_json::json!({ "action": "preview_overlay" }));
+                    }
                     "toggle_interactive" => {
+                        if let Some(win) = app.get_webview_window("overlay") {
+                            show_overlay_window(&win, false);
+                        }
                         let _ = app.emit("piniance-tray", serde_json::json!({ "action": "toggle_interactive" }));
+                    }
+                    "hide_overlay" => {
+                        if let Some(win) = app.get_webview_window("overlay") {
+                            hide_overlay_window(&win);
+                        }
+                        let _ = app.emit("piniance-tray", serde_json::json!({ "action": "hide_overlay" }));
                     }
                     "toggle_mode" => {
                         let _ = app.emit("piniance-tray", serde_json::json!({ "action": "toggle_mode" }));
@@ -206,6 +278,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_click_through,
+            show_overlay,
+            hide_overlay,
             open_meeting_url,
             dispatch_antigravity
         ])

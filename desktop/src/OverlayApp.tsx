@@ -36,7 +36,7 @@ export function OverlayApp() {
     () => (localStorage.getItem('piniance_corner') as Corner) || 'bottom-right',
   );
   const [interactive, setInteractive] = useState(false);
-  const [visible, setVisible] = useState(true);
+  const [visible, setVisible] = useState(false);
   const [micMode, setMicMode] = useState<MicMode>('hold');
   const [isHolding, setIsHolding] = useState(false);
   const [sessionState, setSessionState] = useState<'OFF' | 'CONNECTING' | 'LIVE'>('OFF');
@@ -64,10 +64,11 @@ export function OverlayApp() {
   phaseRef.current = phase;
   speakingRef.current = speaking;
 
-  const setClickThrough = useCallback(async (ignore: boolean) => {
-    setInteractive(!ignore);
+  const hideFully = useCallback(async () => {
+    setVisible(false);
+    setInteractive(false);
     if (isTauri()) {
-      await invoke('set_click_through', { ignore }).catch(() => undefined);
+      await invoke('hide_overlay').catch(() => undefined);
     }
   }, []);
 
@@ -75,11 +76,10 @@ export function OverlayApp() {
     window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
       if (phaseRef.current === 'IDLE' && !speakingRef.current) {
-        setVisible(false);
-        void setClickThrough(true);
+        void hideFully();
       }
-    }, 6000);
-  }, [setClickThrough]);
+    }, 5000);
+  }, [hideFully]);
 
   const wakeOverlay = useCallback(
     (nextPhase: OverlayPhase, nextCaption: string, keepInteractive = false) => {
@@ -87,11 +87,12 @@ export function OverlayApp() {
       setVisible(true);
       setPhase(nextPhase);
       setCaption(nextCaption);
-      if (keepInteractive) {
-        void setClickThrough(false);
+      setInteractive(keepInteractive);
+      if (isTauri()) {
+        void invoke('show_overlay', { clickThrough: !keepInteractive }).catch(() => undefined);
       }
     },
-    [setClickThrough],
+    [],
   );
 
   const setMicEnabled = useCallback((enabled: boolean) => {
@@ -317,9 +318,13 @@ export function OverlayApp() {
     });
 
     void listen<{ action: string }>('piniance-tray', (ev) => {
-      if (ev.payload.action === 'toggle_interactive') {
-        setVisible(true);
-        void setClickThrough(interactive);
+      if (ev.payload.action === 'preview_overlay') {
+        wakeOverlay('LISTENING', 'Preview aktif (Click-Through). Tahan Ctrl+Shift+Space untuk ngobrol!', false);
+        scheduleAutoHide();
+      } else if (ev.payload.action === 'toggle_interactive') {
+        wakeOverlay('IDLE', 'Mode Interaktif: Alt+Click untuk pindah pojok, atau klik Sembunyikan.', true);
+      } else if (ev.payload.action === 'hide_overlay') {
+        void hideFully();
       } else if (ev.payload.action === 'toggle_mode') {
         setMicMode((prev) => {
           const next = prev === 'hold' ? 'handsfree' : 'hold';
@@ -327,6 +332,7 @@ export function OverlayApp() {
             setMicEnabled(next === 'handsfree');
           }
           wakeOverlay(next === 'handsfree' ? 'LISTENING' : 'IDLE', `Mode diubah ke ${next === 'handsfree' ? 'Hands-Free Live' : 'Hold-to-Talk'}`);
+          scheduleAutoHide();
           return next;
         });
       }
@@ -338,7 +344,7 @@ export function OverlayApp() {
       unlistenHotkey?.();
       unlistenTray?.();
     };
-  }, [ensureLiveSession, interactive, micMode, sessionState, setClickThrough, setMicEnabled, wakeOverlay]);
+  }, [ensureLiveSession, hideFully, micMode, scheduleAutoHide, sessionState, setMicEnabled, wakeOverlay]);
 
   // Render live 60 FPS RadenianceRig bust inside the corner companion card
   useEffect(() => {
@@ -411,8 +417,7 @@ export function OverlayApp() {
       setCaption('Aksi sensitif dibatalkan.');
     }
     setPhase('IDLE');
-    void setClickThrough(true);
-    scheduleAutoHide();
+    void hideFully();
   };
 
   const auraActive = phase === 'LISTENING' || phase === 'SPEAKING' || isHolding;
@@ -484,13 +489,10 @@ export function OverlayApp() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setVisible(false);
-                void setClickThrough(true);
-              }}
+              onClick={() => void hideFully()}
               className="px-3 py-1 rounded-full text-white/60 hover:text-white cursor-pointer"
             >
-              Click-Through
+              Sembunyikan
             </button>
           </div>
         )}

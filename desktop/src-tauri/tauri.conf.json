@@ -15,8 +15,12 @@
       {
         "label": "overlay",
         "title": "PiNiance Overlay",
+        "visible": false,
+        "focus": false,
         "fullscreen": false,
-        "maximized": true,
+        "maximized": false,
+        "width": 1280,
+        "height": 720,
         "resizable": false,
         "decorations": false,
         "transparent": true,
