@@ -96,6 +96,7 @@ export function OverlayApp() {
   const phaseRef = useRef<OverlayPhase>(phase);
   const speakingRef = useRef<boolean>(speaking);
   const exprRef = useRef<ExprOverride | null>(exprOverride);
+  const desiredMicRef = useRef<boolean>(false);
   phaseRef.current = phase;
   speakingRef.current = speaking;
   exprRef.current = exprOverride;
@@ -133,6 +134,7 @@ export function OverlayApp() {
   );
 
   const setMicEnabled = useCallback((enabled: boolean) => {
+    desiredMicRef.current = enabled;
     streamRef.current?.getAudioTracks().forEach((track) => {
       track.enabled = enabled;
     });
@@ -174,7 +176,7 @@ export function OverlayApp() {
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         mediaStream.getAudioTracks().forEach((t) => {
-          t.enabled = startUnmuted;
+          t.enabled = desiredMicRef.current || startUnmuted;
         });
         streamRef.current = mediaStream;
 
@@ -189,11 +191,9 @@ export function OverlayApp() {
           }
         };
 
-        const dc = pc.createDataChannel('events');
-        dcRef.current = dc;
-        dc.onmessage = async (ev) => {
+        const handleDataEvent = async (dc: RTCDataChannel, rawData: unknown) => {
           try {
-            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            const msg = JSON.parse(String(rawData)) as Record<string, unknown>;
             const et = String(msg.event_type || '');
             if (et === 'output.audio.start') {
               setSpeaking(true);
@@ -203,6 +203,25 @@ export function OverlayApp() {
             if (et === 'output.audio.stop' || et === 'output.interrupted') {
               setSpeaking(false);
               setPhase('IDLE');
+              scheduleAutoHide();
+            }
+            if (et === 'interaction.status_update') {
+              const st = String(msg.status || '');
+              if (st === 'idle') {
+                setSpeaking(false);
+                if (phaseRef.current !== 'CONFIRM_GATE') {
+                  setPhase('IDLE');
+                  scheduleAutoHide();
+                }
+              } else if (st === 'failed' || st === 'cancelled') {
+                setSpeaking(false);
+                wakeOverlay('IDLE', `Sesi Live: ${st}`);
+                scheduleAutoHide();
+              }
+            }
+            if (et === 'error') {
+              const errObj = (msg.error as Record<string, unknown>) || {};
+              wakeOverlay('IDLE', `Gemini error: ${String(errObj.message || errObj.code || 'unknown')}`);
               scheduleAutoHide();
             }
             if (et === 'output.transcript.stop' && msg.source === 'model' && typeof msg.text === 'string') {
@@ -230,14 +249,17 @@ export function OverlayApp() {
                   });
                   if (launched.length) toolResult = { ok: true, launched };
                 }
+                scheduleAutoHide();
               } else if (name === 'open_url') {
                 const url = String(args.url || '');
                 wakeOverlay('SPEAKING', `Membuka ${url}...`);
                 if (isTauri()) {
                   await invoke('open_url', { url }).catch((e) => {
                     toolResult = { ok: false, error: String(e) };
+                    wakeOverlay('IDLE', `URL ditolak: ${String(e)}`);
                   });
                 }
+                scheduleAutoHide();
               } else if (name === 'media_control') {
                 const action = String(args.action || '');
                 wakeOverlay('SPEAKING', `Kontrol media: ${action}`);
@@ -246,6 +268,7 @@ export function OverlayApp() {
                     toolResult = { ok: false, error: String(e) };
                   });
                 }
+                scheduleAutoHide();
               } else if (name === 'power_action') {
                 const action = String(args.action || '');
                 if (isTauri()) {
@@ -261,7 +284,6 @@ export function OverlayApp() {
                 }
               } else if (name === 'delegate_to_antigravity') {
                 const task = String(args.task || '');
-                wakeOverlay('THINKING', `Meneruskan ke Antigravity: ${task}`);
                 if (isTauri()) {
                   const resObj = await invoke<{ status: string; message: string }>('dispatch_antigravity', {
                     task,
@@ -270,6 +292,12 @@ export function OverlayApp() {
                   if (resObj.status === 'confirmation_required') {
                     setPendingConfirm({ kind: 'antigravity', label: resObj.message, payload: task });
                     wakeOverlay('CONFIRM_GATE', resObj.message, true);
+                  } else if (resObj.status === 'queued_local') {
+                    // Honest feedback instead of staying stuck on THINKING!
+                    wakeOverlay('IDLE', resObj.message);
+                    scheduleAutoHide();
+                  } else {
+                    wakeOverlay('THINKING', `Diteruskan ke Antigravity: ${task}`);
                   }
                   toolResult = resObj;
                 }
@@ -285,19 +313,28 @@ export function OverlayApp() {
                 toolResult = (await apiRes.json().catch(() => ({ ok: apiRes.ok }))) as Record<string, unknown>;
               }
 
-              dc.send(
-                JSON.stringify({
-                  event_type: 'function_result',
-                  call_id: callId,
-                  name,
-                  is_error: false,
-                  result: toolResult,
-                }),
-              );
+              if (dc.readyState === 'open') {
+                dc.send(
+                  JSON.stringify({
+                    event_type: 'function_result',
+                    call_id: callId,
+                    name,
+                    is_error: toolResult.ok === false,
+                    result: toolResult,
+                  }),
+                );
+              }
             }
           } catch {
             // Ignore malformed frames
           }
+        };
+
+        const dc = pc.createDataChannel('events');
+        dcRef.current = dc;
+        dc.onmessage = (ev) => void handleDataEvent(dc, ev.data);
+        pc.ondatachannel = (ev) => {
+          ev.channel.onmessage = (msgEv) => void handleDataEvent(ev.channel, msgEv.data);
         };
 
         const offer = await pc.createOffer();

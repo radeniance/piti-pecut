@@ -141,6 +141,16 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
             if (et === 'output.audio.stop' || et === 'output.interrupted') {
               setSpeaking(false);
             }
+            if (et === 'interaction.status_update') {
+              const st = String(msg.status || '');
+              if (st === 'idle' || st === 'failed' || st === 'cancelled') {
+                setSpeaking(false);
+              }
+            }
+            if (et === 'error') {
+              const errObj = (msg.error as Record<string, unknown>) || {};
+              appendLine('System', `Gemini error: ${String(errObj.message || errObj.code || 'unknown')}`);
+            }
             if (et === 'output.transcript.stop' && typeof msg.text === 'string') {
               appendLine(msg.source === 'user' ? 'Bos' : 'PiNiance', msg.text);
             }
