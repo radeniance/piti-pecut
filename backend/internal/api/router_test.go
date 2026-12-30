@@ -135,4 +135,44 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 	if dangerOut["status"] != "confirmation_required" {
 		t.Fatalf("expected destructive task to require confirmation, got %+v", dangerOut)
 	}
+
+	// 7. Voice & Persona update (male voice Puck / Charon)
+	pRes := doReq(http.MethodPost, "/api/persona", map[string]any{
+		"voice_name":     "Puck",
+		"persona_prompt": "Lebih santai saat weekend",
+	})
+	defer pRes.Body.Close()
+	if pRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 persona update, got %d", pRes.StatusCode)
+	}
+
+	// 8. Instant whitelisted laptop control tools (open_app, media_control, gated power_action)
+	appRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "open_app",
+		"args": map[string]any{"apps": []string{"chrome", "whatsapp"}},
+	})
+	defer appRes.Body.Close()
+	if appRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 open_app, got %d", appRes.StatusCode)
+	}
+
+	medRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "media_control",
+		"args": map[string]any{"action": "volume_up"},
+	})
+	defer medRes.Body.Close()
+	if medRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 media_control, got %d", medRes.StatusCode)
+	}
+
+	pwrRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "power_action",
+		"args": map[string]any{"action": "sleep"},
+	})
+	defer pwrRes.Body.Close()
+	var pwrOut map[string]any
+	_ = json.NewDecoder(pwrRes.Body).Decode(&pwrOut)
+	if pwrOut["status"] != "confirmation_required" {
+		t.Fatalf("expected power_action sleep to require confirmation, got %+v", pwrOut)
+	}
 }

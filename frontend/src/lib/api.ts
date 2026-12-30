@@ -66,6 +66,12 @@ export const brainApi = {
       body: JSON.stringify({ start, end }),
     }),
 
+  setPersona: (voice_name: string, persona_prompt: string) =>
+    request<UserSettings>('/api/persona', {
+      method: 'POST',
+      body: JSON.stringify({ voice_name, persona_prompt }),
+    }),
+
   createItem: (payload: {
     source: 'calendar' | 'gmail';
     title: string;

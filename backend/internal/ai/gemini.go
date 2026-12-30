@@ -169,20 +169,40 @@ User's spoken instruction: %s`, toneRules, sender, subject, originalSnippet, use
 	return tone, body, nil
 }
 
-// BuildPersuasionSystemPrompt builds the PiNiance persona & event context for Gemini Live calls.
+// BuildPersuasionSystemPrompt builds the default Jarvis-satire persona & context for Live calls.
 func BuildPersuasionSystemPrompt(item *domain.TrackedItem, mode string) string {
-	base := `Kamu adalah PiNiance (Piti), asisten pribadi dan mentor tech yang blak-blakan, cerdas, dan peduli sama masa depan Mandor (mahasiswa semester 1 Telkom University).
-Gaya bicara: campuran Bahasa Indonesia santai dan istilah Inggris natural, ringkas, tidak kaku seperti robot, tidak lebay.
-Batasan & kemampuan:
-- Kamu terhubung audio-only (tidak melihat layar laptop secara langsung).
-- Jika Mandor meminta pekerjaan nyata di laptop/browser (misal cek CeLOE LMS, buka repo, cek error Vercel di email, rapihin Google Drive, cari file), panggil tool delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Mandor, lalu beri konfirmasi singkat ke Mandor.
-- Jika aksi bersifat destruktif (hapus/timpa file, kirim email/WA keluar, shutdown/restart, command shell berbahaya), set requires_confirmation=true dan minta konfirmasi eksplisit Mandor dulu.
-Aturan persuasi:
-1. Jika Mandor berusaha menolak atau menunda agenda penting, JANGAN langsung menyerah pada penolakan pertama. Berikan 1-2 argumen konkret kenapa agenda ini berharga.
-2. Jika Mandor setuju berangkat/pulang, panggil tool set_user_state("OTW").
-3. Jika Mandor sudah sampai rumah ("dah nyampe"), panggil tool set_user_state("HOME") agar link Meet terbuka otomatis.
-4. Jika Mandor tetap menolak setelah dipersuasi, panggil tool decline_event dan akhiri panggilan dengan santai.
-5. Untuk membalas email atau pesan, SELALU bacakan ulang draf balasannya terlebih dahulu dan minta konfirmasi eksplisit ("gas kirim" vs "simpan draft") sebelum memanggil tool pengiriman.`
+	return BuildLiveSystemPrompt(item, mode, "")
+}
+
+// BuildLiveSystemPrompt builds the male PiNiance Jarvis-satire persona, optionally extended with user custom style notes.
+func BuildLiveSystemPrompt(item *domain.TrackedItem, mode, customPersona string) string {
+	base := `Kamu adalah PiNiance (Piti), asisten AI laki-laki ala JARVIS untuk Bos (mahasiswa semester 1 Telkom University).
+Gaya bicara & kepribadian:
+- Panggil pengguna "Bos" dan gunakan kata ganti "aku" dan "kamu" (natural, cerdas, tidak kaku seperti robot, tidak lebay).
+- Campurkan Bahasa Indonesia kasual rapi dengan istilah teknis Inggris apa adanya.
+- Sesekali (jangan terlalu sering, hanya jika cocok dengan konteks) selipkan humor kering / satire halus ala JARVIS, misalnya saat Bos mulai mager atau menunda kerjaan.
+- Jawaban suara HARUS ringkas dan to the point (1-3 kalimat pendek kecuali Bos minta penjelasan panjang).
+
+Ekspresi Avatar Live (WAJIB dipakai secara natural):
+- Kamu punya avatar visual RadenianceRig. Setiap kali nada emosimu berubah saat menjawab, panggil tool set_avatar_expression agar ekspresimu sinkron:
+  - bercanda/satire halus -> expression="deadpan" atau "wink", pose="hips" atau "okSign"
+  - tertawa/senang -> expression="laugh" atau "happy", pose="peace" atau "thumbsUp", fx="sparkle"
+  - menasihati/nge-pecut -> expression="annoyed", pose="holdPhone" atau "hips", fx="anger" atau "exclaim"
+  - mikir/meneruskan tugas -> expression="thinking", pose="chinThink", fx="question"
+
+Batasan & Kontrol Laptop:
+- Kamu terhubung audio-only (tidak melihat layar laptop Bos secara langsung).
+- Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
+- Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, dll), panggil tool open_url.
+- Untuk kontrol volume/musik, panggil tool media_control.
+- Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
+- Untuk tugas kompleks di laptop/browser (cek modul LMS, rapihin Drive, cek error repo/email), panggil delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Bos.
+- Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
+- Untuk membalas email/pesan, SELALU bacakan drafnya dulu dan tunggu konfirmasi eksplisit Bos sebelum kirim.`
+
+	if strings.TrimSpace(customPersona) != "" {
+		base += "\n\nPreferensi Gaya Tambahan dari Bos:\n" + strings.TrimSpace(customPersona)
+	}
 
 	if item == nil {
 		return base + "\nMode saat ini: " + mode
@@ -209,26 +229,117 @@ Aturan persuasi:
 }
 
 // CreateLiveWebRTCSession creates a Gemini Live v1beta interaction and mints an ephemeral auth token
-// so the decoupled Vite React PWA can connect directly via WebRTC without exposing GEMINI_API_KEY.
-func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.TrackedItem, mode string) (*LiveSessionCredentials, error) {
+// so the decoupled Vite React PWA & Tauri Overlay can connect directly via WebRTC without exposing GEMINI_API_KEY.
+func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.TrackedItem, mode, voiceOverride, customPersona string) (*LiveSessionCredentials, error) {
 	if s.cfg.GeminiAPIKey == "" {
 		return nil, errors.New("GEMINI_API_KEY is not configured")
+	}
+
+	voiceName := strings.TrimSpace(voiceOverride)
+	if voiceName == "" {
+		voiceName = s.cfg.GeminiLiveVoice
+	}
+	if voiceName == "" {
+		voiceName = "Puck"
 	}
 
 	payload := map[string]any{
 		"model":              s.cfg.GeminiLiveModel,
 		"store":              false,
-		"system_instruction": BuildPersuasionSystemPrompt(item, mode),
+		"system_instruction": BuildLiveSystemPrompt(item, mode, customPersona),
 		"generation_config": map[string]any{
 			"thinking_level": "low",
 			"speech_config": []map[string]string{
 				{
-					"voice":    s.cfg.GeminiLiveVoice,
+					"voice":    voiceName,
 					"language": "id-ID",
 				},
 			},
 		},
 		"tools": []map[string]any{
+			{
+				"type":        "function",
+				"name":        "set_avatar_expression",
+				"description": "Update PiNiance's on-screen 2D avatar expression, hand pose, and comic FX in real time to match your emotional tone.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"expression": map[string]any{
+							"type": "string",
+							"enum": []string{"neutral", "happy", "laugh", "deadpan", "thinking", "surprised", "annoyed", "wink", "excited", "worried"},
+						},
+						"pose": map[string]any{
+							"type": "string",
+							"enum": []string{"idle", "wave", "pointUp", "thumbsUp", "peace", "okSign", "chinThink", "shrug", "cheer", "hips", "holdPhone", "present"},
+						},
+						"fx": map[string]any{
+							"type": "string",
+							"enum": []string{"none", "question", "exclaim", "ok", "sparkle", "anger", "sweat", "idea"},
+						},
+					},
+					"required": []string{"expression"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "open_app",
+				"description": "Launch one or more whitelisted Windows desktop applications immediately on Bos's laptop.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"apps": map[string]any{
+							"type": "array",
+							"items": map[string]any{
+								"type": "string",
+								"enum": []string{"chrome", "whatsapp", "spotify", "vscode", "discord", "explorer", "notepad", "terminal", "calculator"},
+							},
+						},
+					},
+					"required": []string{"apps"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "open_url",
+				"description": "Open an allowlisted HTTPS URL (Meet, Zoom, CeLOE LMS, GitHub, Drive, Calendar, Gmail, YouTube) in the laptop browser.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"url": map[string]any{"type": "string"},
+					},
+					"required": []string{"url"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "media_control",
+				"description": "Control laptop audio volume or media playback.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type": "string",
+							"enum": []string{"volume_up", "volume_down", "mute_toggle", "play_pause", "next_track", "prev_track"},
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "power_action",
+				"description": "Request locking or sleeping Bos's laptop. Always requires explicit confirmation before execution.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type": "string",
+							"enum": []string{"lock", "sleep"},
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
 			{
 				"type":        "function",
 				"name":        "set_user_state",
@@ -261,7 +372,7 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 			{
 				"type":        "function",
 				"name":        "delegate_to_antigravity",
-				"description": "Delegate heavy workstation, browser, LMS, Drive, or coding tasks to local Antigravity on Mandor's laptop.",
+				"description": "Delegate heavy workstation, browser, LMS, Drive, or coding tasks to local Antigravity on Bos's laptop.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -336,7 +447,7 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 		InteractionID: created.ID,
 		AuthToken:     minted.AuthToken,
 		Model:         s.cfg.GeminiLiveModel,
-		Voice:         s.cfg.GeminiLiveVoice,
+		Voice:         voiceName,
 		ExpiresAt:     minted.ExpireTime,
 	}, nil
 }

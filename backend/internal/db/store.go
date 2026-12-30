@@ -18,6 +18,7 @@ type Store interface {
 	SetMuted(ctx context.Context, muted bool) (domain.UserSettings, error)
 	SetQuietHours(ctx context.Context, startHHMM, endHHMM string) (domain.UserSettings, error)
 	SetLaptopOnline(ctx context.Context, online bool) (domain.UserSettings, error)
+	UpdateVoicePersona(ctx context.Context, voiceName, personaPrompt string) (domain.UserSettings, error)
 
 	// OAuth tokens
 	SaveOAuthToken(ctx context.Context, token domain.OAuthToken) error

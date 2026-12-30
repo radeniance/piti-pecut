@@ -20,6 +20,8 @@ export interface UserSettings {
   quiet_hours_start: string;
   quiet_hours_end: string;
   laptop_online: boolean;
+  voice_name: string;
+  persona_prompt: string;
   updated_at: string;
 }
 
@@ -87,3 +89,9 @@ export interface LiveSessionCredentials {
 }
 
 export type AvatarMood = 'idle' | 'listening' | 'thinking' | 'speaking' | 'pecut' | 'otw' | 'confirmed';
+
+export interface AvatarExpressionOverride {
+  expression?: string;
+  pose?: string;
+  fx?: string;
+}

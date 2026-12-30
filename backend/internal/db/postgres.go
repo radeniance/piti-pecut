@@ -16,6 +16,9 @@ import (
 //go:embed migrations/001_init.sql
 var initMigrationSQL string
 
+//go:embed migrations/002_persona_settings.sql
+var personaMigrationSQL string
+
 // PostgresStore persists PiNiance Brain state to Supabase PostgreSQL via pgxpool.
 type PostgresStore struct {
 	pool *pgxpool.Pool
@@ -47,6 +50,10 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 		pool.Close()
 		return nil, fmt.Errorf("apply initial migration: %w", err)
 	}
+	if _, err := pool.Exec(ctx, personaMigrationSQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply persona migration: %w", err)
+	}
 
 	return &PostgresStore{pool: pool}, nil
 }
@@ -60,12 +67,13 @@ func (s *PostgresStore) Close() {
 func (s *PostgresStore) GetSettings(ctx context.Context) (domain.UserSettings, error) {
 	var out domain.UserSettings
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, updated_at
+		SELECT id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
 		FROM user_settings
 		WHERE id = 1
 	`).Scan(
 		&out.ID, &out.PresenceState, &out.IsMuted,
-		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline, &out.UpdatedAt,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
 	)
 	return out, err
 }
@@ -76,10 +84,11 @@ func (s *PostgresStore) UpdatePresence(ctx context.Context, state domain.Presenc
 		UPDATE user_settings
 		SET presence_state = $1, updated_at = NOW()
 		WHERE id = 1
-		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, updated_at
+		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
 	`, state).Scan(
 		&out.ID, &out.PresenceState, &out.IsMuted,
-		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline, &out.UpdatedAt,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
 	)
 	return out, err
 }
@@ -90,10 +99,11 @@ func (s *PostgresStore) SetMuted(ctx context.Context, muted bool) (domain.UserSe
 		UPDATE user_settings
 		SET is_muted = $1, updated_at = NOW()
 		WHERE id = 1
-		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, updated_at
+		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
 	`, muted).Scan(
 		&out.ID, &out.PresenceState, &out.IsMuted,
-		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline, &out.UpdatedAt,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
 	)
 	return out, err
 }
@@ -104,10 +114,11 @@ func (s *PostgresStore) SetQuietHours(ctx context.Context, startHHMM, endHHMM st
 		UPDATE user_settings
 		SET quiet_hours_start = $1, quiet_hours_end = $2, updated_at = NOW()
 		WHERE id = 1
-		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, updated_at
+		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
 	`, startHHMM, endHHMM).Scan(
 		&out.ID, &out.PresenceState, &out.IsMuted,
-		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline, &out.UpdatedAt,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
 	)
 	return out, err
 }
@@ -118,10 +129,26 @@ func (s *PostgresStore) SetLaptopOnline(ctx context.Context, online bool) (domai
 		UPDATE user_settings
 		SET laptop_online = $1, updated_at = NOW()
 		WHERE id = 1
-		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, updated_at
+		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
 	`, online).Scan(
 		&out.ID, &out.PresenceState, &out.IsMuted,
-		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline, &out.UpdatedAt,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
+	)
+	return out, err
+}
+
+func (s *PostgresStore) UpdateVoicePersona(ctx context.Context, voiceName, personaPrompt string) (domain.UserSettings, error) {
+	var out domain.UserSettings
+	err := s.pool.QueryRow(ctx, `
+		UPDATE user_settings
+		SET voice_name = $1, persona_prompt = $2, updated_at = NOW()
+		WHERE id = 1
+		RETURNING id, presence_state, is_muted, quiet_hours_start, quiet_hours_end, laptop_online, voice_name, persona_prompt, updated_at
+	`, voiceName, personaPrompt).Scan(
+		&out.ID, &out.PresenceState, &out.IsMuted,
+		&out.QuietHoursStart, &out.QuietHoursEnd, &out.LaptopOnline,
+		&out.VoiceName, &out.PersonaPrompt, &out.UpdatedAt,
 	)
 	return out, err
 }

@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/presence", s.requireSecret(http.HandlerFunc(s.handleSetPresence)))
 	mux.Handle("POST /api/mute", s.requireSecret(http.HandlerFunc(s.handleSetMute)))
 	mux.Handle("POST /api/quiet-hours", s.requireSecret(http.HandlerFunc(s.handleSetQuietHours)))
+	mux.Handle("POST /api/persona", s.requireSecret(http.HandlerFunc(s.handleSetPersona)))
 	mux.Handle("GET /api/items", s.requireSecret(http.HandlerFunc(s.handleListItems)))
 	mux.Handle("POST /api/items", s.requireSecret(http.HandlerFunc(s.handleCreateItem)))
 	mux.Handle("POST /api/items/{id}/action", s.requireSecret(http.HandlerFunc(s.handleItemAction)))
@@ -238,6 +239,41 @@ func (s *Server) handleSetQuietHours(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hub.BroadcastEvent("settings_updated", settings)
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (s *Server) handleSetPersona(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VoiceName     string `json:"voice_name"`
+		PersonaPrompt string `json:"persona_prompt"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	voiceName := strings.TrimSpace(req.VoiceName)
+	if voiceName == "" {
+		voiceName = "Puck"
+	}
+	allowedVoices := map[string]bool{
+		"Puck":          true,
+		"Zubenelgenubi": true,
+		"Fenrir":        true,
+		"Charon":        true,
+		"Orus":          true,
+		"Fola":          true,
+	}
+	if !allowedVoices[voiceName] {
+		writeError(w, http.StatusBadRequest, "unsupported voice_name")
+		return
+	}
+	settings, err := s.store.UpdateVoicePersona(r.Context(), voiceName, strings.TrimSpace(req.PersonaPrompt))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.AppendLog(r.Context(), nil, "PERSONA_UPDATED", map[string]any{"voice": voiceName})
 	s.hub.BroadcastEvent("settings_updated", settings)
 	writeJSON(w, http.StatusOK, settings)
 }
@@ -469,7 +505,8 @@ func (s *Server) handleCreateLiveSession(w http.ResponseWriter, r *http.Request)
 		item, _ = s.store.GetTrackedItem(r.Context(), req.ItemID)
 	}
 
-	creds, err := s.aiSvc.CreateLiveWebRTCSession(r.Context(), item, req.Mode)
+	settings, _ := s.store.GetSettings(r.Context())
+	creds, err := s.aiSvc.CreateLiveWebRTCSession(r.Context(), item, req.Mode, settings.VoiceName, settings.PersonaPrompt)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -544,6 +581,102 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 		s.hub.BroadcastEvent("draft_created", draft)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draft": draft})
 
+	case "open_app":
+		var apps []string
+		if rawList, ok := req.Args["apps"].([]any); ok {
+			for _, v := range rawList {
+				if name, ok := v.(string); ok {
+					clean := strings.ToLower(strings.TrimSpace(name))
+					if isWhitelistedApp(clean) {
+						apps = append(apps, clean)
+					}
+				}
+			}
+		}
+		if single, ok := req.Args["app"].(string); ok {
+			clean := strings.ToLower(strings.TrimSpace(single))
+			if isWhitelistedApp(clean) {
+				apps = append(apps, clean)
+			}
+		}
+		if len(apps) == 0 {
+			writeError(w, http.StatusBadRequest, "no whitelisted apps provided")
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_OPEN_APP", map[string]any{"apps": apps})
+		s.hub.BroadcastEvent("laptop_open_app", map[string]any{"apps": apps})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "executed",
+			"apps":    apps,
+			"message": "Sent open_app command to laptop companion.",
+		})
+
+	case "open_url":
+		targetURL, _ := req.Args["url"].(string)
+		targetURL = strings.TrimSpace(targetURL)
+		if !isAllowedOpenURL(targetURL) {
+			writeError(w, http.StatusBadRequest, "url is not in the safe allowlist")
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_OPEN_URL", map[string]any{"url": targetURL})
+		s.hub.BroadcastEvent("laptop_open_url", map[string]any{"url": targetURL})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "executed",
+			"url":     targetURL,
+			"message": "Sent open_url command to laptop companion.",
+		})
+
+	case "media_control":
+		action, _ := req.Args["action"].(string)
+		action = strings.ToLower(strings.TrimSpace(action))
+		allowedMedia := map[string]bool{
+			"volume_up": true, "volume_down": true, "mute_toggle": true,
+			"play_pause": true, "next_track": true, "prev_track": true,
+		}
+		if !allowedMedia[action] {
+			writeError(w, http.StatusBadRequest, "unsupported media action")
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_MEDIA_CONTROL", map[string]any{"action": action})
+		s.hub.BroadcastEvent("laptop_media_control", map[string]any{"action": action})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "executed",
+			"action":  action,
+			"message": "Sent media_control to laptop companion.",
+		})
+
+	case "power_action":
+		action, _ := req.Args["action"].(string)
+		action = strings.ToLower(strings.TrimSpace(action))
+		if action != "lock" && action != "sleep" {
+			writeError(w, http.StatusBadRequest, "power action must be lock or sleep")
+			return
+		}
+		confirmed, _ := req.Args["confirmed"].(bool)
+		if !confirmed {
+			_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_POWER_GATED", map[string]any{"action": action})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                    false,
+				"status":                "confirmation_required",
+				"requires_confirmation": true,
+				"action":                action,
+				"task":                  "Laptop power action: " + action,
+				"message":               "Power action requires explicit confirmation from Bos.",
+			})
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_POWER_EXECUTED", map[string]any{"action": action})
+		s.hub.BroadcastEvent("laptop_power_action", map[string]any{"action": action, "confirmed": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "executed",
+			"action":  action,
+			"message": "Confirmed power_action dispatched to laptop companion.",
+		})
+
 	case "delegate_to_antigravity":
 		task, _ := req.Args["task"].(string)
 		task = strings.TrimSpace(task)
@@ -579,6 +712,43 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported tool name")
 	}
+}
+
+func isWhitelistedApp(name string) bool {
+	allowed := map[string]bool{
+		"chrome": true, "whatsapp": true, "spotify": true, "vscode": true,
+		"discord": true, "explorer": true, "notepad": true, "terminal": true, "calculator": true,
+	}
+	return allowed[name]
+}
+
+func isAllowedOpenURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(lower, "http://localhost:") || strings.HasPrefix(lower, "http://127.0.0.1:") {
+		return true
+	}
+	if !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	prefixes := []string{
+		"https://meet.google.com/",
+		"https://teams.microsoft.com/",
+		"https://zoom.us/",
+		"https://lms.telkomuniversity.ac.id",
+		"https://github.com",
+		"https://drive.google.com",
+		"https://calendar.google.com",
+		"https://mail.google.com",
+		"https://www.youtube.com",
+		"https://youtube.com",
+		"https://den.my.id",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return strings.Contains(lower, ".zoom.us/")
 }
 
 func isDestructiveTask(task string) bool {

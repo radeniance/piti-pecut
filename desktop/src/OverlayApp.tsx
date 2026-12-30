@@ -17,9 +17,16 @@ type Corner = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
 type MicMode = 'hold' | 'handsfree';
 type OverlayPhase = 'IDLE' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'CONFIRM_GATE';
 
+interface ExprOverride {
+  expression?: string;
+  pose?: string;
+  fx?: string;
+}
+
 interface PendingConfirm {
-  callId: string;
-  task: string;
+  kind: 'antigravity' | 'power';
+  label: string;
+  payload: string;
 }
 
 const CORNER_CLASSES: Record<Corner, string> = {
@@ -30,6 +37,32 @@ const CORNER_CLASSES: Record<Corner, string> = {
 };
 
 const isTauri = () => Boolean(window.__TAURI_INTERNALS__);
+
+let audioCtx: AudioContext | null = null;
+function playChime(freqs: number[], dur = 0.13) {
+  try {
+    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    audioCtx = audioCtx || new Ctor();
+    const now = audioCtx.currentTime;
+    freqs.forEach((f, idx) => {
+      if (!audioCtx) return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      const t0 = now + idx * 0.085;
+      osc.frequency.setValueAtTime(f, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.11, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    });
+  } catch {
+    // Ignore audio errors
+  }
+}
 
 export function OverlayApp() {
   const [corner, setCorner] = useState<Corner>(
@@ -42,8 +75,9 @@ export function OverlayApp() {
   const [sessionState, setSessionState] = useState<'OFF' | 'CONNECTING' | 'LIVE'>('OFF');
   const [speaking, setSpeaking] = useState(false);
   const [phase, setPhase] = useState<OverlayPhase>('IDLE');
-  const [caption, setCaption] = useState('Tahan Ctrl+Shift+Space untuk ngobrol dengan PiNiance.');
+  const [caption, setCaption] = useState('Tahan Ctrl+Shift+Space untuk ngobrol dengan PiNiance, Bos.');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [exprOverride, setExprOverride] = useState<ExprOverride | null>(null);
 
   const [brainUrl] = useState(
     () => localStorage.getItem('piniance_api_base') || 'http://localhost:8090',
@@ -61,12 +95,15 @@ export function OverlayApp() {
 
   const phaseRef = useRef<OverlayPhase>(phase);
   const speakingRef = useRef<boolean>(speaking);
+  const exprRef = useRef<ExprOverride | null>(exprOverride);
   phaseRef.current = phase;
   speakingRef.current = speaking;
+  exprRef.current = exprOverride;
 
   const hideFully = useCallback(async () => {
     setVisible(false);
     setInteractive(false);
+    setExprOverride(null);
     if (isTauri()) {
       await invoke('hide_overlay').catch(() => undefined);
     }
@@ -101,7 +138,6 @@ export function OverlayApp() {
     });
   }, []);
 
-  // Open a single persistent audio-only gemini-live-1 WebRTC session (auto-suspends when muted, 0 fake heartbeats)
   const ensureLiveSession = useCallback(
     async (startUnmuted: boolean) => {
       if (sessionState === 'LIVE' || sessionState === 'CONNECTING') {
@@ -153,7 +189,8 @@ export function OverlayApp() {
             const et = String(msg.event_type || '');
             if (et === 'output.audio.start') {
               setSpeaking(true);
-              wakeOverlay('SPEAKING', 'PiNiance sedang berbicara...');
+              playChime([523.25, 659.25], 0.11);
+              wakeOverlay('SPEAKING', 'PiNiance berbicara...');
             }
             if (et === 'output.audio.stop' || et === 'output.interrupted') {
               setSpeaking(false);
@@ -169,7 +206,52 @@ export function OverlayApp() {
               const args = (msg.arguments as Record<string, unknown>) || {};
               let toolResult: Record<string, unknown> = { ok: true };
 
-              if (name === 'delegate_to_antigravity') {
+              if (name === 'set_avatar_expression') {
+                const expr = typeof args.expression === 'string' ? args.expression : 'neutral';
+                const pose = typeof args.pose === 'string' ? args.pose : undefined;
+                const fx = typeof args.fx === 'string' ? args.fx : 'none';
+                setExprOverride({ expression: expr, pose, fx });
+                toolResult = { ok: true, expression: expr };
+              } else if (name === 'open_app') {
+                const apps = Array.isArray(args.apps) ? args.apps.map(String) : [];
+                wakeOverlay('SPEAKING', `Membuka ${apps.join(', ')}, Bos!`);
+                if (isTauri()) {
+                  const launched = await invoke<string[]>('open_app', { apps }).catch((e) => {
+                    toolResult = { ok: false, error: String(e) };
+                    return [];
+                  });
+                  if (launched.length) toolResult = { ok: true, launched };
+                }
+              } else if (name === 'open_url') {
+                const url = String(args.url || '');
+                wakeOverlay('SPEAKING', `Membuka ${url}...`);
+                if (isTauri()) {
+                  await invoke('open_url', { url }).catch((e) => {
+                    toolResult = { ok: false, error: String(e) };
+                  });
+                }
+              } else if (name === 'media_control') {
+                const action = String(args.action || '');
+                wakeOverlay('SPEAKING', `Kontrol media: ${action}`);
+                if (isTauri()) {
+                  await invoke('media_control', { action }).catch((e) => {
+                    toolResult = { ok: false, error: String(e) };
+                  });
+                }
+              } else if (name === 'power_action') {
+                const action = String(args.action || '');
+                if (isTauri()) {
+                  const resObj = await invoke<{ status: string; message: string }>('power_action', {
+                    action,
+                    confirmed: false,
+                  });
+                  if (resObj.status === 'confirmation_required') {
+                    setPendingConfirm({ kind: 'power', label: resObj.message, payload: action });
+                    wakeOverlay('CONFIRM_GATE', resObj.message, true);
+                  }
+                  toolResult = resObj;
+                }
+              } else if (name === 'delegate_to_antigravity') {
                 const task = String(args.task || '');
                 wakeOverlay('THINKING', `Meneruskan ke Antigravity: ${task}`);
                 if (isTauri()) {
@@ -178,12 +260,10 @@ export function OverlayApp() {
                     confirmed: false,
                   });
                   if (resObj.status === 'confirmation_required') {
-                    setPendingConfirm({ callId, task });
+                    setPendingConfirm({ kind: 'antigravity', label: resObj.message, payload: task });
                     wakeOverlay('CONFIRM_GATE', resObj.message, true);
                   }
                   toolResult = resObj;
-                } else {
-                  toolResult = { status: 'delegated', task };
                 }
               } else {
                 const apiRes = await fetch(`${brainUrl}/api/live/tool-call`, {
@@ -208,7 +288,7 @@ export function OverlayApp() {
               );
             }
           } catch {
-            // Ignore malformed events
+            // Ignore malformed frames
           }
         };
 
@@ -245,7 +325,7 @@ export function OverlayApp() {
     [apiSecret, brainUrl, scheduleAutoHide, sessionState, setMicEnabled, wakeOverlay],
   );
 
-  // Sync WebSocket with PiNiance Brain (?role=agent) so laptop_online lights up & Meet URLs auto-open
+  // Persistent WebSocket to PiNiance Brain: executes commands spoken from Phone PWA directly on this laptop!
   useEffect(() => {
     const wsBase = brainUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
     const url = `${wsBase}/ws?role=agent&secret=${encodeURIComponent(apiSecret)}`;
@@ -258,23 +338,45 @@ export function OverlayApp() {
         ws = new WebSocket(url);
         ws.onmessage = async (ev) => {
           const msg = JSON.parse(String(ev.data)) as { type?: string; payload?: Record<string, unknown> };
-          if (msg.type === 'open_meeting_url' && msg.payload?.meeting_url) {
-            const meetUrl = String(msg.payload.meeting_url);
-            wakeOverlay('SPEAKING', `Welcome back! Membuka link Meet...`);
+          const p = msg.payload || {};
+
+          if (msg.type === 'open_meeting_url' && p.meeting_url) {
+            playChime([523.25, 659.25], 0.14);
+            wakeOverlay('SPEAKING', 'Welcome back Bos! Membuka link Meet...');
+            if (isTauri()) await invoke('open_url', { url: String(p.meeting_url) }).catch(() => undefined);
+            scheduleAutoHide();
+          } else if (msg.type === 'laptop_open_app' && Array.isArray(p.apps)) {
+            const apps = p.apps.map(String);
+            playChime([523.25, 659.25], 0.12);
+            setExprOverride({ expression: 'wink', pose: 'okSign', fx: 'ok' });
+            wakeOverlay('SPEAKING', `Membuka ${apps.join(', ')} di laptop, Bos!`);
+            if (isTauri()) await invoke('open_app', { apps }).catch(() => undefined);
+            scheduleAutoHide();
+          } else if (msg.type === 'laptop_open_url' && p.url) {
+            playChime([523.25, 659.25], 0.12);
+            wakeOverlay('SPEAKING', `Membuka link di browser laptop...`);
+            if (isTauri()) await invoke('open_url', { url: String(p.url) }).catch(() => undefined);
+            scheduleAutoHide();
+          } else if (msg.type === 'laptop_media_control' && p.action) {
+            wakeOverlay('SPEAKING', `Media: ${String(p.action)}`);
+            if (isTauri()) await invoke('media_control', { action: String(p.action) }).catch(() => undefined);
+            scheduleAutoHide();
+          } else if (msg.type === 'laptop_power_action' && p.action && p.confirmed) {
+            wakeOverlay('SPEAKING', `Menjalankan ${String(p.action)} laptop, Bos...`);
+            if (isTauri()) await invoke('power_action', { action: String(p.action), confirmed: true }).catch(() => undefined);
+          } else if (msg.type === 'delegate_antigravity' && p.task) {
+            wakeOverlay('THINKING', `Menjalankan via Antigravity: ${String(p.task)}`);
             if (isTauri()) {
-              await invoke('open_meeting_url', { url: meetUrl }).catch(() => undefined);
-            } else {
-              window.open(meetUrl, '_blank', 'noopener');
+              await invoke('dispatch_antigravity', {
+                task: String(p.task),
+                confirmed: Boolean(p.confirmed),
+              }).catch(() => undefined);
             }
             scheduleAutoHide();
-          }
-          if (msg.type === 'delegate_antigravity' && msg.payload?.task) {
-            const task = String(msg.payload.task);
-            const confirmed = Boolean(msg.payload.confirmed);
-            wakeOverlay('THINKING', `Menjalankan via Antigravity: ${task}`);
-            if (isTauri()) {
-              await invoke('dispatch_antigravity', { task, confirmed }).catch(() => undefined);
-            }
+          } else if (msg.type === 'item_updated' && (p.status === 'NOTIFYING' || p.status === 'ESCALATED_CALL')) {
+            playChime([587.33, 880, 1174.66], 0.16);
+            setExprOverride({ expression: 'annoyed', pose: 'holdPhone', fx: 'exclaim' });
+            wakeOverlay('SPEAKING', `Bos, pengingat: ${String(p.title || 'Agenda Penting')}`);
             scheduleAutoHide();
           }
         };
@@ -294,7 +396,6 @@ export function OverlayApp() {
     };
   }, [apiSecret, brainUrl, scheduleAutoHide, wakeOverlay]);
 
-  // Listen to native Tauri events (Global Hold-to-Talk shortcut & Tray menu actions)
   useEffect(() => {
     if (!isTauri()) return;
     let unlistenHotkey: (() => void) | undefined;
@@ -302,15 +403,17 @@ export function OverlayApp() {
 
     void listen<{ state: string }>('piniance-hotkey', (ev) => {
       if (ev.payload.state === 'pressed') {
+        playChime([440], 0.08);
         setIsHolding(true);
-        wakeOverlay('LISTENING', 'Mendengarkan... (lepas Ctrl+Shift+Space untuk kirim)');
+        setExprOverride(null);
+        wakeOverlay('LISTENING', 'Mendengarkan, Bos... (lepas Ctrl+Shift+Space untuk kirim)');
         void ensureLiveSession(true);
       } else if (ev.payload.state === 'released') {
         setIsHolding(false);
         if (micMode === 'hold') {
           setMicEnabled(false);
           setPhase('THINKING');
-          setCaption('Memproses suaramu...');
+          setCaption('Memproses suaramu, Bos...');
         }
       }
     }).then((fn) => {
@@ -319,7 +422,8 @@ export function OverlayApp() {
 
     void listen<{ action: string }>('piniance-tray', (ev) => {
       if (ev.payload.action === 'preview_overlay') {
-        wakeOverlay('LISTENING', 'Preview aktif (Click-Through). Tahan Ctrl+Shift+Space untuk ngobrol!', false);
+        playChime([523.25, 659.25], 0.12);
+        wakeOverlay('LISTENING', 'Preview aktif (Click-Through). Tahan Ctrl+Shift+Space untuk ngobrol, Bos!', false);
         scheduleAutoHide();
       } else if (ev.payload.action === 'toggle_interactive') {
         wakeOverlay('IDLE', 'Mode Interaktif: Alt+Click untuk pindah pojok, atau klik Sembunyikan.', true);
@@ -346,7 +450,6 @@ export function OverlayApp() {
     };
   }, [ensureLiveSession, hideFully, micMode, scheduleAutoHide, sessionState, setMicEnabled, wakeOverlay]);
 
-  // Render live 60 FPS RadenianceRig bust inside the corner companion card
   useEffect(() => {
     let rafId = 0;
     const render = (ms: number) => {
@@ -356,6 +459,7 @@ export function OverlayApp() {
         if (ctx) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           const p = phaseRef.current;
+          const ov = exprRef.current;
           const talking = speakingRef.current || p === 'SPEAKING';
           let expression = 'neutral';
           let pose = 'idle';
@@ -382,12 +486,12 @@ export function OverlayApp() {
             scale: 0.56,
             t: ms / 1000,
             framing: 'bust',
-            expression,
-            pose,
+            expression: ov?.expression || expression,
+            pose: ov?.pose || pose,
             motion: talking ? 'talk' : 'idle',
             blink: 'auto',
             speaking: talking,
-            fx,
+            fx: ov?.fx || fx,
             shadow: false,
           });
         }
@@ -398,7 +502,6 @@ export function OverlayApp() {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Snap-to-Corner repositioning strictly on Alt + Click
   const handleAltSnap = (e: React.MouseEvent) => {
     if (!e.altKey) return;
     const order: Corner[] = ['bottom-right', 'bottom-left', 'top-left', 'top-right'];
@@ -408,13 +511,14 @@ export function OverlayApp() {
   };
 
   const handleConfirmDecision = async (approve: boolean) => {
-    const task = pendingConfirm?.task;
+    const req = pendingConfirm;
     setPendingConfirm(null);
-    if (approve && task && isTauri()) {
-      await invoke('dispatch_antigravity', { task, confirmed: true }).catch(() => undefined);
-      setCaption(`Dikonfirmasi & dikirim ke Antigravity: ${task}`);
-    } else {
-      setCaption('Aksi sensitif dibatalkan.');
+    if (approve && req && isTauri()) {
+      if (req.kind === 'power') {
+        await invoke('power_action', { action: req.payload, confirmed: true }).catch(() => undefined);
+      } else {
+        await invoke('dispatch_antigravity', { task: req.payload, confirmed: true }).catch(() => undefined);
+      }
     }
     setPhase('IDLE');
     void hideFully();
@@ -424,12 +528,9 @@ export function OverlayApp() {
 
   return (
     <div className="w-screen h-screen relative overflow-hidden bg-transparent">
-      {/* Full-Screen Click-Through Sakura Pink -> Sky Cyan Ambient Border Aura */}
       <div className={`ambient-edge-aura ${auraActive ? 'active' : 'idle'}`} />
-
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
 
-      {/* Docked Snap-to-Corner Companion Card */}
       <div
         onClick={handleAltSnap}
         title="Alt+Click untuk pindah pojok (Snap-to-Corner)"

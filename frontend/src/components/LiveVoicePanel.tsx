@@ -1,36 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { brainApi } from '../lib/api';
-import type { AvatarMood, TrackedItem } from '../types';
+import { playHoldStart, playReplyReady } from '../lib/sound';
+import type { AvatarExpressionOverride, AvatarMood, TrackedItem } from '../types';
 import { RadenianceAvatar } from './RadenianceAvatar';
 
 interface Props {
   activeItem?: TrackedItem;
+  voiceName: string;
   onRefresh: () => void;
 }
 
 interface TranscriptEntry {
-  speaker: 'PiNiance' | 'Mandor' | 'System';
+  speaker: 'PiNiance' | 'Bos' | 'System';
   text: string;
 }
 
-interface PendingConfirmTask {
-  callId: string;
-  task: string;
+interface PendingConfirmAction {
+  toolName: 'delegate_to_antigravity' | 'power_action';
+  label: string;
+  args: Record<string, unknown>;
 }
 
 type MicMode = 'hold' | 'handsfree';
 
-export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
+export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
   const [status, setStatus] = useState<'IDLE' | 'CONNECTING' | 'LIVE' | 'ERROR'>('IDLE');
   const [micMode, setMicMode] = useState<MicMode>('hold');
   const [isHolding, setIsHolding] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [pendingTask, setPendingTask] = useState<PendingConfirmTask | null>(null);
+  const [liveExpr, setLiveExpr] = useState<AvatarExpressionOverride | null>(null);
+  const [toolBadge, setToolBadge] = useState('expression: neutral · pose: idle');
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([
     {
       speaker: 'System',
-      text: 'Audio-only persistent gemini-live-1 session (auto-suspend saat diam, 0 token terbuang, tanpa lihat layar). Tugas berat laptop otomatis didelegasikan ke Antigravity.',
+      text: 'Audio-only persistent gemini-live-1 (auto-suspend 0 token saat diam). Tahan badan PiNiance di kiri untuk mulai ngobrol, Bos!',
     },
   ]);
 
@@ -39,7 +44,9 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
   const streamRef = useRef<MediaStream | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const micModeRef = useRef<MicMode>(micMode);
+  const statusRef = useRef(status);
   micModeRef.current = micMode;
+  statusRef.current = status;
 
   const appendLine = useCallback((speaker: TranscriptEntry['speaker'], text: string) => {
     setTranscript((prev) => [...prev.slice(-16), { speaker, text }]);
@@ -60,41 +67,25 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
     streamRef.current = null;
     setSpeaking(false);
     setIsHolding(false);
-    setPendingTask(null);
+    setLiveExpr(null);
+    setPendingConfirm(null);
+    setToolBadge('expression: neutral · pose: idle');
     setStatus('IDLE');
   }, []);
 
   useEffect(() => cleanup, [cleanup]);
 
-  // Sync mic track state whenever switching Hold-to-Talk vs Hands-Free
   useEffect(() => {
     if (status !== 'LIVE') return;
     setMicEnabled(micMode === 'handsfree' ? true : isHolding);
   }, [micMode, isHolding, status, setMicEnabled]);
 
-  // Spacebar Hold-to-Talk shortcut when Live session is open in Hold mode
-  useEffect(() => {
-    if (status !== 'LIVE' || micMode !== 'hold') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      e.preventDefault();
-      setIsHolding(true);
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== 'Space') return;
-      setIsHolding(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [status, micMode]);
-
-  const sendToolResult = (callId: string, name: string, result: Record<string, unknown>, isError = false) => {
+  const sendToolResult = (
+    callId: string,
+    name: string,
+    result: Record<string, unknown>,
+    isError = false,
+  ) => {
     dcRef.current?.send(
       JSON.stringify({
         event_type: 'function_result',
@@ -106,126 +97,202 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
     );
   };
 
-  const startSession = async () => {
-    setErrorMsg('');
-    setStatus('CONNECTING');
-    appendLine('System', 'Membuka sesi persistent gemini-live-1 via WebRTC...');
-
-    try {
-      const creds = await brainApi.createLiveSession(activeItem?.id, 'pwa_webrtc_voice');
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      // Default muted in Hold-to-Talk so idle burns 0 audio tokens!
-      mediaStream.getAudioTracks().forEach((t) => {
-        t.enabled = micModeRef.current === 'handsfree';
-      });
-      streamRef.current = mediaStream;
-
-      const pc = new RTCPeerConnection();
-      pcRef.current = pc;
-      mediaStream.getTracks().forEach((track) => pc.addTrack(track, mediaStream));
-
-      pc.ontrack = (ev) => {
-        if (audioRef.current && ev.streams[0]) {
-          audioRef.current.srcObject = ev.streams[0];
-          void audioRef.current.play().catch(() => undefined);
-        }
-      };
-
-      const dc = pc.createDataChannel('events');
-      dcRef.current = dc;
-      dc.onmessage = async (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          const et = String(msg.event_type || '');
-          if (et === 'output.audio.start') setSpeaking(true);
-          if (et === 'output.audio.stop' || et === 'output.interrupted') setSpeaking(false);
-          if (et === 'output.transcript.stop' && typeof msg.text === 'string') {
-            appendLine(msg.source === 'user' ? 'Mandor' : 'PiNiance', msg.text);
-          }
-          if (et === 'function_call') {
-            const name = String(msg.name || '');
-            const callId = String(msg.call_id || '');
-            const args = (msg.arguments as Record<string, unknown>) || {};
-            appendLine('System', `Tool -> ${name}(${JSON.stringify(args)})`);
-            try {
-              const res = await brainApi.executeLiveTool(name, args);
-              if (name === 'delegate_to_antigravity' && res.status === 'confirmation_required') {
-                setPendingTask({ callId, task: String(res.task || args.task || '') });
-                sendToolResult(callId, name, res, false);
-              } else {
-                sendToolResult(callId, name, res, false);
-              }
-              onRefresh();
-            } catch (toolErr) {
-              sendToolResult(callId, name, { error: String(toolErr) }, true);
-            }
-          }
-        } catch {
-          // Ignore non-JSON frames
-        }
-      };
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-
-      const sdpRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(creds.interaction_id)}:webrtc`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': creds.auth_token,
-          },
-          body: JSON.stringify({ offer_sdp: offer.sdp }),
-        },
-      );
-      if (!sdpRes.ok) {
-        throw new Error(`WebRTC SDP failed (${sdpRes.status}): ${await sdpRes.text()}`);
+  const startSession = useCallback(
+    async (startUnmuted: boolean) => {
+      if (statusRef.current === 'LIVE' || statusRef.current === 'CONNECTING') {
+        setMicEnabled(startUnmuted);
+        return;
       }
-      const { answer_sdp } = (await sdpRes.json()) as { answer_sdp: string };
-      await pc.setRemoteDescription({ type: 'answer', sdp: answer_sdp });
+      setErrorMsg('');
+      setStatus('CONNECTING');
+      appendLine('System', `Membuka sesi persistent gemini-live-1 (suara: ${voiceName || 'Puck'})...`);
 
-      setStatus('LIVE');
-      appendLine(
-        'System',
-        micModeRef.current === 'hold'
-          ? 'Tersambung! Tahan tombol Talk (atau Space) saat ngomong, lepas untuk kirim.'
-          : 'Tersambung dalam mode Hands-Free Live. Langsung ngobrol aja!',
-      );
-    } catch (err) {
-      cleanup();
-      setStatus('ERROR');
-      const message = err instanceof Error ? err.message : String(err);
-      setErrorMsg(message);
-      appendLine('System', `Gagal sambung: ${message}`);
+      try {
+        const creds = await brainApi.createLiveSession(activeItem?.id, 'pwa_webrtc_voice');
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        mediaStream.getAudioTracks().forEach((t) => {
+          t.enabled = startUnmuted || micModeRef.current === 'handsfree';
+        });
+        streamRef.current = mediaStream;
+
+        const pc = new RTCPeerConnection();
+        pcRef.current = pc;
+        mediaStream.getTracks().forEach((track) => pc.addTrack(track, mediaStream));
+
+        pc.ontrack = (ev) => {
+          if (audioRef.current && ev.streams[0]) {
+            audioRef.current.srcObject = ev.streams[0];
+            void audioRef.current.play().catch(() => undefined);
+          }
+        };
+
+        const dc = pc.createDataChannel('events');
+        dcRef.current = dc;
+        dc.onmessage = async (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            const et = String(msg.event_type || '');
+            if (et === 'output.audio.start') {
+              setSpeaking(true);
+              playReplyReady();
+            }
+            if (et === 'output.audio.stop' || et === 'output.interrupted') {
+              setSpeaking(false);
+            }
+            if (et === 'output.transcript.stop' && typeof msg.text === 'string') {
+              appendLine(msg.source === 'user' ? 'Bos' : 'PiNiance', msg.text);
+            }
+            if (et === 'function_call') {
+              const name = String(msg.name || '');
+              const callId = String(msg.call_id || '');
+              const args = (msg.arguments as Record<string, unknown>) || {};
+
+              // Live Avatar Expression tool runs locally in browser with 0ms latency!
+              if (name === 'set_avatar_expression') {
+                const expr = typeof args.expression === 'string' ? args.expression : 'neutral';
+                const pose = typeof args.pose === 'string' ? args.pose : undefined;
+                const fx = typeof args.fx === 'string' ? args.fx : 'none';
+                setLiveExpr({ expression: expr, pose, fx });
+                setToolBadge(`expression: ${expr}${pose ? ` · pose: ${pose}` : ''}`);
+                sendToolResult(callId, name, { ok: true, expression: expr });
+                return;
+              }
+
+              appendLine('System', `Aksi -> ${name}(${JSON.stringify(args)})`);
+              setToolBadge(`${name} executing...`);
+              try {
+                const res = await brainApi.executeLiveTool(name, args);
+                if (
+                  (name === 'delegate_to_antigravity' || name === 'power_action') &&
+                  res.status === 'confirmation_required'
+                ) {
+                  setPendingConfirm({
+                    toolName: name,
+                    label: String(res.task || args.task || args.action || name),
+                    args,
+                  });
+                  setLiveExpr({ expression: 'surprised', pose: 'pointUp', fx: 'exclaim' });
+                }
+                sendToolResult(callId, name, res, false);
+                onRefresh();
+              } catch (toolErr) {
+                sendToolResult(callId, name, { error: String(toolErr) }, true);
+              }
+            }
+          } catch {
+            // Ignore non-JSON frames
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        const sdpRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(creds.interaction_id)}:webrtc`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': creds.auth_token,
+            },
+            body: JSON.stringify({ offer_sdp: offer.sdp }),
+          },
+        );
+        if (!sdpRes.ok) {
+          throw new Error(`WebRTC SDP failed (${sdpRes.status}): ${await sdpRes.text()}`);
+        }
+        const { answer_sdp } = (await sdpRes.json()) as { answer_sdp: string };
+        await pc.setRemoteDescription({ type: 'answer', sdp: answer_sdp });
+
+        setStatus('LIVE');
+        appendLine(
+          'System',
+          micModeRef.current === 'hold'
+            ? 'Tersambung! Tahan badan PiNiance (atau Space) saat bicara, lepas untuk kirim.'
+            : 'Tersambung dalam mode Hands-Free Live!',
+        );
+      } catch (err) {
+        cleanup();
+        setStatus('ERROR');
+        const message = err instanceof Error ? err.message : String(err);
+        setErrorMsg(message);
+        appendLine('System', `Gagal sambung: ${message}`);
+      }
+    },
+    [activeItem?.id, appendLine, cleanup, onRefresh, setMicEnabled, voiceName],
+  );
+
+  const handleBodyHoldStart = useCallback(() => {
+    if (micMode !== 'hold') return;
+    playHoldStart();
+    setIsHolding(true);
+    setLiveExpr(null);
+    setToolBadge('mic: UNMUTED (Hold-to-Talk)');
+    if (statusRef.current !== 'LIVE') {
+      void startSession(true);
+    } else {
+      setMicEnabled(true);
     }
-  };
+  }, [micMode, setMicEnabled, startSession]);
 
-  const confirmDelegatedTask = async (approve: boolean) => {
-    if (!pendingTask) return;
-    const task = pendingTask.task;
-    setPendingTask(null);
+  const handleBodyHoldEnd = useCallback(() => {
+    if (!isHolding) return;
+    setIsHolding(false);
+    if (micMode === 'hold') {
+      setMicEnabled(false);
+      setToolBadge('processing / suspended (0 token)');
+    }
+  }, [isHolding, micMode, setMicEnabled]);
+
+  // Desktop keyboard Spacebar Hold-to-Talk shortcut
+  useEffect(() => {
+    if (micMode !== 'hold') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      handleBodyHoldStart();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      handleBodyHoldEnd();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [micMode, handleBodyHoldStart, handleBodyHoldEnd]);
+
+  const resolvePendingConfirm = async (approve: boolean) => {
+    if (!pendingConfirm) return;
+    const { toolName, label, args } = pendingConfirm;
+    setPendingConfirm(null);
     if (!approve) {
-      appendLine('System', `Aksi dibatalkan: "${task}"`);
+      appendLine('System', `Dibatalkan: ${label}`);
+      setLiveExpr({ expression: 'neutral', pose: 'idle', fx: 'none' });
       return;
     }
     try {
-      await brainApi.executeLiveTool('delegate_to_antigravity', { task, confirmed: true });
-      appendLine('System', `Dikonfirmasi & dikirim ke Antigravity: "${task}"`);
+      await brainApi.executeLiveTool(toolName, { ...args, confirmed: true });
+      appendLine('System', `Dikonfirmasi & dieksekusi: ${label}`);
+      setLiveExpr({ expression: 'wink', pose: 'okSign', fx: 'ok' });
       onRefresh();
     } catch (err) {
-      appendLine('System', `Gagal delegasi: ${String(err)}`);
+      appendLine('System', `Gagal eksekusi: ${String(err)}`);
     }
   };
 
   const micLive = status === 'LIVE' && (micMode === 'handsfree' || isHolding);
-  const auraActive = micLive || speaking;
+  const auraActive = micLive || speaking || isHolding;
   const avatarMood: AvatarMood =
     speaking
       ? 'speaking'
-      : micLive
+      : micLive || isHolding
         ? 'listening'
         : status === 'CONNECTING'
           ? 'thinking'
@@ -233,11 +300,13 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
             ? 'pecut'
             : 'idle';
 
+  const latestSpoken = [...transcript].reverse().find((t) => t.speaker === 'PiNiance')?.text;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
 
-      {/* Avatar & Voice Controls Card */}
+      {/* Mobile-First Body-as-Hold-to-Talk Character Stage */}
       <div className="lg:col-span-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 flex flex-col justify-between gap-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -253,15 +322,14 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
             <span className="text-xs font-medium text-[var(--muted)]">
               {status === 'LIVE'
                 ? micLive
-                  ? 'Listening...'
+                  ? 'Mendengarkan, Bos...'
                   : speaking
-                    ? 'PiNiance Speaking'
-                    : 'Session Suspended (0 token)'
-                : 'Audio-Only WebRTC'}
+                    ? `PiNiance (${voiceName || 'Puck'})`
+                    : 'Standby (0 token)'
+                : `${voiceName || 'Puck'} · Male`}
             </span>
           </div>
 
-          {/* Dual-Mode Toggle Pill */}
           <div className="inline-flex rounded-full p-0.5 bg-[var(--surface-soft)] border border-[var(--border)] text-xs">
             <button
               type="button"
@@ -276,77 +344,93 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
             </button>
             <button
               type="button"
-              onClick={() => setMicMode('handsfree')}
+              onClick={() => {
+                setMicMode('handsfree');
+                if (status !== 'LIVE') void startSession(true);
+              }}
               className={`px-3 py-1 rounded-full transition-colors cursor-pointer ${
                 micMode === 'handsfree'
                   ? 'bg-[var(--surface)] text-[var(--ink)] font-medium shadow-xs'
                   : 'text-[var(--muted)]'
               }`}
             >
-              Hands-Free
+              Live
             </button>
           </div>
         </div>
 
-        <RadenianceAvatar mood={avatarMood} speaking={speaking} auraActive={auraActive} />
+        {/* Mobile Speech Bubble Preview */}
+        {latestSpoken && (
+          <div className="rounded-2xl px-4 py-2.5 text-xs text-center bg-[var(--surface-soft)] border border-[var(--border)] leading-relaxed">
+            &ldquo;{latestSpoken}&rdquo;
+          </div>
+        )}
 
-        <div className="space-y-2.5">
-          {status !== 'LIVE' ? (
-            <button
-              type="button"
-              onClick={startSession}
-              disabled={status === 'CONNECTING'}
-              className="w-full py-3 rounded-full text-sm font-medium text-white bg-gradient-to-r from-[#ee6b98] to-[#3eb4d4] hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-50"
-            >
-              {status === 'CONNECTING' ? 'Menyambungkan...' : 'Mulai Sesi Live (Rp0)'}
-            </button>
-          ) : (
-            <div className="flex items-center gap-2.5">
-              {micMode === 'hold' ? (
-                <button
-                  type="button"
-                  onPointerDown={() => setIsHolding(true)}
-                  onPointerUp={() => setIsHolding(false)}
-                  onPointerLeave={() => setIsHolding(false)}
-                  className={`flex-1 py-3 rounded-full text-sm font-medium transition-all select-none cursor-pointer ${
-                    isHolding
-                      ? 'text-white bg-gradient-to-r from-[#ee6b98] to-[#3eb4d4] scale-[0.99]'
-                      : 'bg-[var(--surface-soft)] text-[var(--ink)] border border-[var(--border-strong)] hover:border-[var(--pink)]'
-                  }`}
-                >
-                  {isHolding ? 'Lepas untuk Kirim...' : 'Tahan untuk Bicara (Space)'}
-                </button>
-              ) : (
-                <div className="flex-1 py-3 px-4 rounded-full text-center text-xs font-medium bg-[var(--surface-soft)] text-[var(--cyan)] border border-[var(--border)]">
-                  Mic Aktif Terus (Hands-Free)
-                </div>
-              )}
+        {/* THE BODY ITSELF IS THE HOLD-TO-TALK BUTTON */}
+        <RadenianceAvatar
+          mood={avatarMood}
+          speaking={speaking}
+          auraActive={auraActive}
+          holding={isHolding}
+          override={isHolding ? null : liveExpr}
+          interactiveHold={micMode === 'hold'}
+          onHoldStart={handleBodyHoldStart}
+          onHoldEnd={handleBodyHoldEnd}
+        />
+
+        <div className="space-y-2.5 text-center">
+          <div
+            className={`inline-flex px-4 py-1.5 rounded-full text-xs font-medium ${
+              isHolding
+                ? 'bg-[var(--pink)] text-white'
+                : 'bg-[var(--surface-soft)] text-[var(--muted)]'
+            }`}
+          >
+            {micMode === 'hold'
+              ? isHolding
+                ? 'Lepas untuk kirim ke PiNiance...'
+                : 'Tahan badan PiNiance (atau Space) untuk bicara'
+              : status === 'LIVE'
+                ? 'Mode Hands-Free Live Aktif'
+                : 'Menyambungkan Hands-Free...'}
+          </div>
+
+          <div className="text-xs mono text-[var(--cyan)] truncate">{toolBadge}</div>
+
+          <div className="flex items-center justify-center gap-2 pt-1">
+            {status !== 'LIVE' ? (
+              <button
+                type="button"
+                onClick={() => void startSession(micMode === 'handsfree')}
+                disabled={status === 'CONNECTING'}
+                className="px-5 py-2 rounded-full text-xs font-medium text-white bg-gradient-to-r from-[#ee6b98] to-[#3eb4d4] cursor-pointer disabled:opacity-50"
+              >
+                {status === 'CONNECTING' ? 'Menyambungkan...' : 'Siapkan Sesi Live (Rp0)'}
+              </button>
+            ) : (
               <button
                 type="button"
                 onClick={cleanup}
-                className="px-4 py-3 rounded-full text-xs font-medium border border-[var(--border-strong)] text-[var(--err)] hover:bg-[var(--surface-soft)] cursor-pointer"
+                className="px-4 py-1.5 rounded-full text-xs font-medium border border-[var(--border-strong)] text-[var(--err)] hover:bg-[var(--surface-soft)] cursor-pointer"
               >
-                Akhiri
+                Akhiri Sesi
               </button>
-            </div>
-          )}
-          <p className="text-center text-xs text-[var(--muted)]">
-            Bebas mikir &ldquo;eee...&rdquo; di mode Hold &middot; Tugas berat diteruskan ke Antigravity
-          </p>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Transcript & Confirmation Gate */}
+      {/* Transcript & Sensitive Action Confirmation Gate */}
       <div className="lg:col-span-7 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 flex flex-col gap-4">
         <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
           <div>
             <h2 className="text-sm font-semibold">Percakapan Live</h2>
             <p className="text-xs text-[var(--muted)]">
-              Konteks: {activeItem ? activeItem.title : 'Asisten Pribadi Umum'}
+              Konteks: {activeItem ? activeItem.title : 'Kontrol Laptop & Asisten Pribadi'}
             </p>
           </div>
           <span className="px-3 py-1 rounded-full text-xs mono bg-[var(--surface-soft)] text-[var(--muted)]">
-            gemini-live-1
+            gemini-live-1 · {voiceName || 'Puck'}
           </span>
         </div>
 
@@ -356,23 +440,23 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
           </div>
         )}
 
-        {pendingTask && (
+        {pendingConfirm && (
           <div className="rounded-2xl p-4 bg-[var(--surface-soft)] border border-[var(--pink)] space-y-2.5">
             <div className="text-xs font-semibold text-[var(--pink)]">
-              Konfirmasi Aksi Sensitif (Antigravity)
+              Konfirmasi Aksi Sensitif ({pendingConfirm.toolName})
             </div>
-            <p className="text-xs text-[var(--ink)]">{pendingTask.task}</p>
+            <p className="text-xs text-[var(--ink)]">{pendingConfirm.label}</p>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => void confirmDelegatedTask(true)}
+                onClick={() => void resolvePendingConfirm(true)}
                 className="px-4 py-1.5 rounded-full text-xs font-medium bg-[var(--pink)] text-white cursor-pointer"
               >
                 Ya, Eksekusi
               </button>
               <button
                 type="button"
-                onClick={() => void confirmDelegatedTask(false)}
+                onClick={() => void resolvePendingConfirm(false)}
                 className="px-4 py-1.5 rounded-full text-xs font-medium border border-[var(--border-strong)] text-[var(--muted)] cursor-pointer"
               >
                 Batal
@@ -386,7 +470,7 @@ export function LiveVoicePanel({ activeItem, onRefresh }: Props) {
             <div
               key={idx}
               className={`rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                entry.speaker === 'Mandor'
+                entry.speaker === 'Bos'
                   ? 'bg-[var(--surface-soft)] ml-8'
                   : entry.speaker === 'PiNiance'
                     ? 'bg-[var(--surface-soft)] border border-[var(--border)] mr-8'

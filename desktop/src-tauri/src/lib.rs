@@ -16,7 +16,7 @@ pub struct DispatchResponse {
 }
 
 /// PRD Section 3.5 security boundary check: blocks destructive, power, external-send, or arbitrary shell tasks
-/// until Mandor explicitly confirms.
+/// until Bos explicitly confirms.
 pub fn is_confirmation_gated(task: &str) -> bool {
     let lower = task.to_lowercase();
     let gated_terms = [
@@ -43,17 +43,62 @@ pub fn is_confirmation_gated(task: &str) -> bool {
     gated_terms.iter().any(|kw| lower.contains(kw))
 }
 
-/// Strict allowlist for auto-opening meeting links on OTW -> HOME arrival.
-pub fn is_safe_meeting_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.starts_with("https://meet.google.com/")
-        || trimmed.starts_with("https://teams.microsoft.com/")
-        || (trimmed.starts_with("https://") && trimmed.contains(".zoom.us/"))
-        || trimmed.starts_with("https://zoom.us/")
+/// Strict allowlist mapping voice app names to safe Windows launch targets.
+pub fn resolve_whitelisted_app(name: &str) -> Option<&'static str> {
+    match name.trim().to_lowercase().as_str() {
+        "chrome" | "google chrome" => Some("chrome"),
+        "whatsapp" | "wa" => Some("whatsapp:"),
+        "spotify" => Some("spotify:"),
+        "vscode" | "vs code" | "code" => Some("code"),
+        "discord" => Some("discord:"),
+        "explorer" | "file explorer" => Some("explorer"),
+        "notepad" => Some("notepad"),
+        "terminal" | "windows terminal" => Some("wt"),
+        "calculator" | "kalkulator" => Some("calc"),
+        _ => None,
+    }
 }
 
-/// Fits the transparent overlay exactly to the primary monitor without using Win32 maximized state
-/// (which conflicts with transparent click-through layered windows on Windows 11).
+/// Strict allowlist for auto-opening safe URLs from voice or OTW -> HOME arrival.
+pub fn is_safe_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("http://localhost:") || lower.starts_with("http://127.0.0.1:") {
+        return true;
+    }
+    if !lower.starts_with("https://") {
+        return false;
+    }
+    let prefixes = [
+        "https://meet.google.com/",
+        "https://teams.microsoft.com/",
+        "https://zoom.us/",
+        "https://lms.telkomuniversity.ac.id",
+        "https://github.com",
+        "https://drive.google.com",
+        "https://calendar.google.com",
+        "https://mail.google.com",
+        "https://www.youtube.com",
+        "https://youtube.com",
+        "https://den.my.id",
+    ];
+    prefixes.iter().any(|p| lower.starts_with(p)) || lower.contains(".zoom.us/")
+}
+
+/// Maps media control action names to Windows virtual key codes.
+pub fn media_virtual_key(action: &str) -> Option<&'static str> {
+    match action.trim().to_lowercase().as_str() {
+        "volume_up" => Some("0xAF"),
+        "volume_down" => Some("0xAE"),
+        "mute_toggle" => Some("0xAD"),
+        "play_pause" => Some("0xB3"),
+        "next_track" => Some("0xB0"),
+        "prev_track" => Some("0xB1"),
+        _ => None,
+    }
+}
+
+/// Fits the transparent overlay exactly to the primary monitor without using Win32 maximized state.
 fn fit_overlay_to_monitor(win: &WebviewWindow) {
     if let Ok(Some(monitor)) = win.primary_monitor() {
         let pos = monitor.position();
@@ -68,7 +113,6 @@ fn show_overlay_window(win: &WebviewWindow, click_through: bool) {
     let _ = win.set_ignore_cursor_events(click_through);
     let _ = win.set_focusable(!click_through);
     let _ = win.show();
-    // Re-apply cursor passthrough after show() so WebView2's child HWND honors it reliably on Windows 11.
     let _ = win.set_ignore_cursor_events(click_through);
 }
 
@@ -98,9 +142,39 @@ fn hide_overlay(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_app(apps: Vec<String>) -> Result<Vec<String>, String> {
+    let mut launched = Vec::new();
+    for raw in apps {
+        if let Some(target) = resolve_whitelisted_app(&raw) {
+            #[cfg(target_os = "windows")]
+            {
+                Command::new("cmd")
+                    .args(["/C", "start", "", target])
+                    .spawn()
+                    .map_err(|e| format!("failed to launch {raw}: {e}"))?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = target;
+            }
+            launched.push(raw);
+        }
+    }
+    if launched.is_empty() {
+        return Err("No whitelisted applications matched request".into());
+    }
+    Ok(launched)
+}
+
+#[tauri::command]
 fn open_meeting_url(url: String) -> Result<(), String> {
-    if !is_safe_meeting_url(&url) {
-        return Err("URL rejected: only HTTPS Google Meet, Zoom, and Teams links are auto-allowed".into());
+    open_url(url)
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !is_safe_url(&url) {
+        return Err("URL rejected: domain is not in PiNiance's safe allowlist".into());
     }
     #[cfg(target_os = "windows")]
     {
@@ -114,6 +188,70 @@ fn open_meeting_url(url: String) -> Result<(), String> {
         let _ = url;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn media_control(action: String) -> Result<String, String> {
+    let vk = media_virtual_key(&action)
+        .ok_or_else(|| format!("unsupported media action: {action}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        let repeats = if action == "volume_up" || action == "volume_down" {
+            3
+        } else {
+            1
+        };
+        let ps_cmd = format!(
+            "$ws = New-Object -ComObject WScript.Shell; 1..{repeats} | ForEach-Object {{ $ws.SendKeys([char]{vk}) }}"
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = vk;
+    }
+    Ok(action)
+}
+
+#[tauri::command]
+fn power_action(action: String, confirmed: bool) -> Result<DispatchResponse, String> {
+    let clean = action.trim().to_lowercase();
+    if clean != "lock" && clean != "sleep" {
+        return Err("power_action only supports 'lock' or 'sleep'".into());
+    }
+    if !confirmed {
+        return Ok(DispatchResponse {
+            status: "confirmation_required".into(),
+            message: format!("Konfirmasi dulu Bos: beneran mau {clean} laptop sekarang?"),
+            conversation_id: None,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match clean.as_str() {
+            "lock" => {
+                Command::new("rundll32.exe")
+                    .args(["user32.dll,LockWorkStation"])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            "sleep" => {
+                Command::new("rundll32.exe")
+                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(DispatchResponse {
+        status: "executed".into(),
+        message: format!("Menjalankan {clean} laptop, Bos."),
+        conversation_id: None,
+    })
 }
 
 #[tauri::command]
@@ -177,7 +315,7 @@ async fn dispatch_antigravity(task: String, confirmed: bool) -> Result<DispatchR
 
     Ok(DispatchResponse {
         status: "delegated".into(),
-        message: format!("Sip, diteruskan ke Antigravity lokal: \"{clean}\""),
+        message: format!("Sip Bos, diteruskan ke Antigravity lokal: \"{clean}\""),
         conversation_id: conv_id,
     })
 }
@@ -189,7 +327,6 @@ pub fn run() {
                 .with_handler(|app, _shortcut, event| {
                     let state = match event.state() {
                         ShortcutState::Pressed => {
-                            // Reveal transparent click-through overlay immediately on Hold-to-Talk press
                             if let Some(win) = app.get_webview_window("overlay") {
                                 show_overlay_window(&win, true);
                             }
@@ -205,17 +342,14 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            // Keep overlay strictly hidden & click-through on launch so desktop is never blocked!
             if let Some(win) = app.get_webview_window("overlay") {
                 fit_overlay_to_monitor(&win);
                 hide_overlay_window(&win);
             }
 
-            // Register Global Hold-to-Talk Shortcut: Ctrl+Shift+Space
             let ptt_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
             let _ = app.global_shortcut().register(ptt_shortcut);
 
-            // Build System Tray menu
             let preview_overlay = MenuItem::with_id(app, "preview_overlay", "Show Overlay (Click-Through)", true, None::<&str>)?;
             let toggle_interactive = MenuItem::with_id(app, "toggle_interactive", "Show Overlay (Interactive)", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide_overlay", "Hide Overlay", true, None::<&str>)?;
@@ -280,7 +414,11 @@ pub fn run() {
             set_click_through,
             show_overlay,
             hide_overlay,
+            open_app,
+            open_url,
             open_meeting_url,
+            media_control,
+            power_action,
             dispatch_antigravity
         ])
         .run(tauri::generate_context!())
@@ -300,10 +438,28 @@ mod tests {
     }
 
     #[test]
-    fn test_safe_meeting_url() {
-        assert!(is_safe_meeting_url("https://meet.google.com/abc-defg-hij"));
-        assert!(is_safe_meeting_url("https://us05web.zoom.us/j/12345"));
-        assert!(!is_safe_meeting_url("http://evil.example.com/phish"));
-        assert!(!is_safe_meeting_url("file:///C:/Windows/System32/calc.exe"));
+    fn test_whitelisted_apps() {
+        assert_eq!(resolve_whitelisted_app("chrome"), Some("chrome"));
+        assert_eq!(resolve_whitelisted_app("WhatsApp"), Some("whatsapp:"));
+        assert_eq!(resolve_whitelisted_app("spotify"), Some("spotify:"));
+        assert_eq!(resolve_whitelisted_app("vscode"), Some("code"));
+        assert_eq!(resolve_whitelisted_app("powershell"), None);
+        assert_eq!(resolve_whitelisted_app("cmd.exe"), None);
+    }
+
+    #[test]
+    fn test_safe_urls() {
+        assert!(is_safe_url("https://meet.google.com/abc-defg-hij"));
+        assert!(is_safe_url("https://lms.telkomuniversity.ac.id/my/"));
+        assert!(is_safe_url("https://us05web.zoom.us/j/12345"));
+        assert!(!is_safe_url("http://evil.example.com/phish"));
+        assert!(!is_safe_url("file:///C:/Windows/System32/calc.exe"));
+    }
+
+    #[test]
+    fn test_power_action_confirmation_gate() {
+        let res = power_action("sleep".into(), false).unwrap();
+        assert_eq!(res.status, "confirmation_required");
+        assert!(power_action("format".into(), true).is_err());
     }
 }

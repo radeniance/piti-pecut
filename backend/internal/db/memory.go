@@ -33,6 +33,8 @@ func NewMemoryStore() *MemoryStore {
 			QuietHoursStart: "23:00",
 			QuietHoursEnd:   "06:00",
 			LaptopOnline:    false,
+			VoiceName:       "Puck",
+			PersonaPrompt:   "",
 			UpdatedAt:       time.Now(),
 		},
 		tokens:       make(map[string]domain.OAuthToken),
@@ -82,6 +84,17 @@ func (m *MemoryStore) SetLaptopOnline(_ context.Context, online bool) (domain.Us
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.settings.LaptopOnline = online
+	m.settings.UpdatedAt = time.Now()
+	return m.settings, nil
+}
+
+func (m *MemoryStore) UpdateVoicePersona(_ context.Context, voiceName, personaPrompt string) (domain.UserSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if voiceName != "" {
+		m.settings.VoiceName = voiceName
+	}
+	m.settings.PersonaPrompt = personaPrompt
 	m.settings.UpdatedAt = time.Now()
 	return m.settings, nil
 }

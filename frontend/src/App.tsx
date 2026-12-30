@@ -3,15 +3,24 @@ import { DraftGatePanel } from './components/DraftGatePanel';
 import { LiveVoicePanel } from './components/LiveVoicePanel';
 import { RadenianceAvatar } from './components/RadenianceAvatar';
 import { brainApi, getApiConfig, saveApiConfig } from './lib/api';
+import { isSoundEnabled, playNotificationChime, setSoundEnabled } from './lib/sound';
 import type { AvatarMood, BrainStateResponse, PresenceState, TrackedItem } from './types';
 
 type TabKey = 'overview' | 'voice' | 'drafts';
 
 const PRESENCE_META: Record<PresenceState, { label: string; caption: string }> = {
-  AWAY: { label: 'Di Luar', caption: 'Siap memantau agenda penting dan menghubungi kamu kalau kelewatan.' },
-  OTW: { label: 'OTW Pulang', caption: 'Status OTW aktif. Begitu sampai rumah, link Meet aktif akan langsung dibuka.' },
-  HOME: { label: 'Di Rumah', caption: 'Semua aman. Panggil lewat Desktop Overlay atau Live Voice kapan aja.' },
+  AWAY: { label: 'Di Luar', caption: 'Siap memantau agenda penting dan mengingatkanmu, Bos.' },
+  OTW: { label: 'OTW Pulang', caption: 'Status OTW aktif. Begitu sampai rumah, link Meet langsung kubuka.' },
+  HOME: { label: 'Di Rumah', caption: 'Semua aman. Tahan badanku di tab Live Voice kapan aja butuh bantuan.' },
 };
+
+const VOICE_OPTIONS = [
+  { id: 'Puck', label: 'Puck — Male Upbeat (Default)' },
+  { id: 'Zubenelgenubi', label: 'Zubenelgenubi — Male Casual' },
+  { id: 'Charon', label: 'Charon — Male Informative (Mentor)' },
+  { id: 'Fenrir', label: 'Fenrir — Male Excitable' },
+  { id: 'Orus', label: 'Orus — Male Firm (Mode Pecut)' },
+];
 
 export function App() {
   const [tab, setTab] = useState<TabKey>(() => {
@@ -26,16 +35,23 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState('');
   const [lightMode, setLightMode] = useState(false);
+  const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toast, setToast] = useState<{ title: string; subtitle: string } | null>(null);
 
   const initCfg = getApiConfig();
   const [cfgUrl, setCfgUrl] = useState(initCfg.baseUrl);
   const [cfgSecret, setCfgSecret] = useState(initCfg.secret);
+  const [voiceChoice, setVoiceChoice] = useState('Puck');
+  const [personaPrompt, setPersonaPrompt] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
       const data = await brainApi.getState();
       setState(data);
+      setVoiceChoice(data.settings.voice_name || 'Puck');
+      setPersonaPrompt(data.settings.persona_prompt || '');
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -53,16 +69,44 @@ export function App() {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let closed = false;
-    let timer = 0;
+    let retryTimer = 0;
+    let toastTimer = 0;
 
     const connect = () => {
       try {
         ws = new WebSocket(brainApi.buildWebSocketUrl());
         ws.onopen = () => setWsConnected(true);
-        ws.onmessage = () => void refresh();
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+            };
+            if (msg.type === 'item_updated' && msg.payload) {
+              const st = String(msg.payload.status || '');
+              if (st === 'NOTIFYING' || st === 'ESCALATED_CALL') {
+                playNotificationChime();
+                setToast({
+                  title: String(msg.payload.title || 'Agenda PiNiance'),
+                  subtitle:
+                    st === 'ESCALATED_CALL'
+                      ? 'Eskalasi penuh! Segera cek agenda ini, Bos.'
+                      : `Pengingat ke-${String(msg.payload.notif_count || 1)} masuk.`,
+                });
+                window.clearTimeout(toastTimer);
+                toastTimer = window.setTimeout(() => setToast(null), 6500);
+              }
+            } else if (msg.type === 'call_escalated') {
+              playNotificationChime();
+            }
+          } catch {
+            // Ignore malformed WS payloads
+          }
+          void refresh();
+        };
         ws.onclose = () => {
           setWsConnected(false);
-          if (!closed) timer = window.setTimeout(connect, 3000);
+          if (!closed) retryTimer = window.setTimeout(connect, 3000);
         };
       } catch {
         setWsConnected(false);
@@ -72,7 +116,8 @@ export function App() {
 
     return () => {
       closed = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(toastTimer);
       ws?.close();
     };
   }, [refresh]);
@@ -105,18 +150,52 @@ export function App() {
     void refresh();
   };
 
-  const handleSaveConfig = () => {
+  const toggleSound = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    setSoundEnabled(next);
+    if (next) playNotificationChime();
+  };
+
+  const handleSaveAllSettings = async () => {
+    setSavingSettings(true);
     saveApiConfig(cfgUrl, cfgSecret);
-    setSettingsOpen(false);
-    void refresh();
+    try {
+      await brainApi.setPersona(voiceChoice, personaPrompt);
+    } catch {
+      // Keep saved API URL/Secret even if backend is currently offline
+    } finally {
+      setSavingSettings(false);
+      setSettingsOpen(false);
+      void refresh();
+    }
   };
 
   const pendingDraftsCount = state?.drafts.filter((d) => d.status === 'PENDING_CONFIRM').length || 0;
   const activeItems = state?.items.filter((i) => !['CONFIRMED', 'DECLINED', 'EXPIRED'].includes(i.status)) || [];
   const presence = state?.settings.presence_state || 'AWAY';
+  const currentVoice = state?.settings.voice_name || 'Puck';
 
   return (
     <div className="min-h-screen px-4 py-5 sm:px-6 sm:py-8">
+      {/* Floating Audio Notification Toast */}
+      {toast && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-32px)] max-w-md rounded-2xl border border-[var(--pink)] bg-[var(--surface)] px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-[var(--pink)]">PiNiance Alert</div>
+            <div className="text-sm font-medium truncate">{toast.title}</div>
+            <div className="text-xs text-[var(--muted)]">{toast.subtitle}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="px-3 py-1 rounded-full text-xs bg-[var(--surface-soft)] text-[var(--muted)] cursor-pointer shrink-0"
+          >
+            OK
+          </button>
+        </div>
+      )}
+
       <div className="max-w-5xl mx-auto space-y-6">
         {/* Soft Minimalist Header */}
         <header className="flex flex-wrap items-center justify-between gap-4">
@@ -139,15 +218,22 @@ export function App() {
                       wsConnected ? 'bg-[var(--ok)]' : 'bg-[var(--warn)]'
                     }`}
                   />
-                  {wsConnected ? 'Live' : 'Offline'}
+                  {wsConnected ? `Live · ${currentVoice}` : 'Offline'}
                 </span>
               </div>
-              <p className="text-xs text-[var(--muted)]">Personal AI Companion &amp; Escalation Brain</p>
+              <p className="text-xs text-[var(--muted)]">Personal AI Companion &amp; Laptop Control</p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Kill Switch Pill */}
+            <button
+              type="button"
+              onClick={toggleSound}
+              className="px-3.5 py-2 rounded-full text-xs font-medium border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
+            >
+              {soundOn ? 'Chime On' : 'Chime Off'}
+            </button>
+
             <button
               type="button"
               onClick={toggleMute}
@@ -218,7 +304,6 @@ export function App() {
         {/* TAB 1: OVERVIEW */}
         {tab === 'overview' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Left Companion Card */}
             <div className="lg:col-span-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 flex flex-col justify-between gap-4">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-[var(--muted)]">Status Pendamping</span>
@@ -237,7 +322,6 @@ export function App() {
                   {PRESENCE_META[presence].caption}
                 </p>
 
-                {/* Presence Segmented Control */}
                 <div className="grid grid-cols-3 p-1 rounded-full bg-[var(--surface-soft)] border border-[var(--border)] text-xs">
                   {(['AWAY', 'OTW', 'HOME'] as const).map((p) => (
                     <button
@@ -255,7 +339,6 @@ export function App() {
                   ))}
                 </div>
 
-                {/* Compact Health Pills */}
                 <div className="pt-2 border-t border-[var(--border)] space-y-2 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-[var(--muted)]">Desktop Companion</span>
@@ -270,16 +353,13 @@ export function App() {
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[var(--muted)]">Jam Tenang</span>
-                    <span className="mono text-[var(--muted)]">
-                      {state?.settings.quiet_hours_start || '23:00'}-{state?.settings.quiet_hours_end || '06:00'} WIB
-                    </span>
+                    <span className="text-[var(--muted)]">Suara Aktif</span>
+                    <span className="text-[var(--cyan)] font-medium">{currentVoice}</span>
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Right Clean Production Feed (Zero Quick Test Clutter) */}
             <div className="lg:col-span-8 space-y-5">
               <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
                 <div className="flex items-center justify-between">
@@ -300,7 +380,7 @@ export function App() {
 
                 {activeItems.length === 0 ? (
                   <div className="rounded-2xl bg-[var(--surface-soft)] p-7 text-center space-y-3">
-                    <p className="text-sm font-medium">Semua agenda dan inbox lagi tenang</p>
+                    <p className="text-sm font-medium">Semua agenda dan inbox lagi tenang, Bos</p>
                     <p className="text-xs text-[var(--muted)] max-w-md mx-auto leading-relaxed">
                       {state?.google_connected
                         ? 'PiNiance lagi mantau Google Calendar & Gmail kamu secara otomatis di belakang layar.'
@@ -346,7 +426,7 @@ export function App() {
                               }`}
                             >
                               {item.status === 'ESCALATED_CALL'
-                                ? 'Memanggil HP'
+                                ? 'Eskalasi Penuh'
                                 : `Notif ${item.notif_count}/${maxN}`}
                             </span>
                           </div>
@@ -391,7 +471,6 @@ export function App() {
                 )}
               </div>
 
-              {/* Clean Activity Feed */}
               <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
                 <h3 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">
                   Aktivitas Terbaru
@@ -420,7 +499,11 @@ export function App() {
 
         {/* TAB 2: LIVE VOICE */}
         {tab === 'voice' && (
-          <LiveVoicePanel activeItem={activeVoiceItem} onRefresh={() => void refresh()} />
+          <LiveVoicePanel
+            activeItem={activeVoiceItem}
+            voiceName={currentVoice}
+            onRefresh={() => void refresh()}
+          />
         )}
 
         {/* TAB 3: REPLY DRAFTS */}
@@ -433,12 +516,12 @@ export function App() {
         )}
       </div>
 
-      {/* Minimalist Settings Modal */}
+      {/* Settings & Voice/Persona Studio Modal */}
       {settingsOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl border border-[var(--border-strong)] bg-[var(--surface)] p-6 space-y-4 shadow-2xl">
+          <div className="w-full max-w-md rounded-3xl border border-[var(--border-strong)] bg-[var(--surface)] p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">Pengaturan Koneksi</h2>
+              <h2 className="text-base font-semibold">Pengaturan &amp; Suara PiNiance</h2>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
@@ -450,32 +533,61 @@ export function App() {
 
             <div className="space-y-3 text-xs">
               <label className="block space-y-1.5">
-                <span className="text-[var(--muted)]">PiNiance Brain URL</span>
-                <input
-                  value={cfgUrl}
-                  onChange={(e) => setCfgUrl(e.target.value)}
+                <span className="text-[var(--muted)]">Suara PiNiance (Male Presets)</span>
+                <select
+                  value={voiceChoice}
+                  onChange={(e) => setVoiceChoice(e.target.value)}
                   className="w-full px-4 py-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink)] outline-none focus:border-[var(--pink)]"
-                />
+                >
+                  {VOICE_OPTIONS.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[var(--muted)]">API Secret (X-PiNiance-Secret)</span>
-                <input
-                  type="password"
-                  value={cfgSecret}
-                  onChange={(e) => setCfgSecret(e.target.value)}
-                  className="w-full px-4 py-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink)] outline-none focus:border-[var(--pink)]"
+                <span className="text-[var(--muted)]">Catatan Gaya Bahasa Tambahan (Opsional)</span>
+                <textarea
+                  rows={3}
+                  value={personaPrompt}
+                  onChange={(e) => setPersonaPrompt(e.target.value)}
+                  placeholder="Default: gaya JARVIS, panggil Bos, aku/kamu, sesekali humor satire tipis sesuai konteks."
+                  className="w-full px-4 py-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink)] outline-none focus:border-[var(--pink)] leading-relaxed"
                 />
               </label>
+
+              <div className="pt-2 border-t border-[var(--border)] space-y-3">
+                <label className="block space-y-1.5">
+                  <span className="text-[var(--muted)]">PiNiance Brain URL</span>
+                  <input
+                    value={cfgUrl}
+                    onChange={(e) => setCfgUrl(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink)] outline-none focus:border-[var(--pink)]"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-[var(--muted)]">API Secret (X-PiNiance-Secret)</span>
+                  <input
+                    type="password"
+                    value={cfgSecret}
+                    onChange={(e) => setCfgSecret(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink)] outline-none focus:border-[var(--pink)]"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 pt-2">
               <button
                 type="button"
-                onClick={handleSaveConfig}
-                className="flex-1 py-2.5 rounded-full text-xs font-medium bg-[var(--pink)] text-white cursor-pointer"
+                disabled={savingSettings}
+                onClick={() => void handleSaveAllSettings()}
+                className="flex-1 py-2.5 rounded-full text-xs font-medium bg-[var(--pink)] text-white cursor-pointer disabled:opacity-50"
               >
-                Simpan &amp; Sambungkan
+                {savingSettings ? 'Menyimpan...' : 'Simpan Pengaturan'}
               </button>
               <a
                 href={`${cfgUrl.replace(/\/+$/, '')}/auth/google/login`}

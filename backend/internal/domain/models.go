@@ -69,6 +69,8 @@ type UserSettings struct {
 	QuietHoursStart string        `json:"quiet_hours_start"` // HH:MM in local TZ (default 23:00)
 	QuietHoursEnd   string        `json:"quiet_hours_end"`   // HH:MM in local TZ (default 06:00)
 	LaptopOnline    bool          `json:"laptop_online"`
+	VoiceName       string        `json:"voice_name"`
+	PersonaPrompt   string        `json:"persona_prompt"`
 	UpdatedAt       time.Time     `json:"updated_at"`
 }
 

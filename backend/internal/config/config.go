@@ -71,7 +71,7 @@ func Load(envFile string) (*Config, error) {
 		GeminiAPIKey:          strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiClassifierModel: envOr("GEMINI_CLASSIFIER_MODEL", "gemini-helium"),
 		GeminiLiveModel:       envOr("GEMINI_LIVE_MODEL", "gemini-live-1"),
-		GeminiLiveVoice:       envOr("GEMINI_LIVE_VOICE", "Fola"),
+		GeminiLiveVoice:       envOr("GEMINI_LIVE_VOICE", "Puck"),
 		TelegramBotToken:      strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		TelegramOwnerChatID:   chatID,
 		TwilioAccountSID:      strings.TrimSpace(os.Getenv("TWILIO_ACCOUNT_SID")),
