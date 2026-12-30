@@ -768,10 +768,17 @@ func isAllowedOpenURL(raw string) bool {
 		"https://lms.telkomuniversity.ac.id",
 		"https://github.com",
 		"https://drive.google.com",
+		"https://docs.google.com",
 		"https://calendar.google.com",
 		"https://mail.google.com",
 		"https://www.youtube.com",
 		"https://youtube.com",
+		"https://m.youtube.com",
+		"https://music.youtube.com",
+		"https://youtu.be/",
+		"https://vercel.com",
+		"https://supabase.com",
+		"https://gemini.google.com",
 		"https://den.my.id",
 	}
 	for _, p := range prefixes {

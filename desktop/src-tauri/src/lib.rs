@@ -76,10 +76,17 @@ pub fn is_safe_url(url: &str) -> bool {
         "https://lms.telkomuniversity.ac.id",
         "https://github.com",
         "https://drive.google.com",
+        "https://docs.google.com",
         "https://calendar.google.com",
         "https://mail.google.com",
         "https://www.youtube.com",
         "https://youtube.com",
+        "https://m.youtube.com",
+        "https://music.youtube.com",
+        "https://youtu.be/",
+        "https://vercel.com",
+        "https://supabase.com",
+        "https://gemini.google.com",
         "https://den.my.id",
     ];
     prefixes.iter().any(|p| lower.starts_with(p)) || lower.contains(".zoom.us/")
@@ -176,6 +183,36 @@ async fn exchange_webrtc_sdp(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "missing answer_sdp in Gemini response".to_string())
+}
+
+#[tauri::command]
+async fn call_brain_tool(
+    brain_url: String,
+    api_secret: String,
+    name: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/live/tool-call", brain_url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("X-PiNiance-Secret", api_secret)
+        .json(&serde_json::json!({ "name": name, "args": args }))
+        .send()
+        .await
+        .map_err(|e| format!("brain tool-call failed: {e}"))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown backend tool error");
+        return Err(format!("Brain tool HTTP {status}: {msg}"));
+    }
+    Ok(body)
 }
 
 #[tauri::command]
@@ -470,6 +507,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             create_live_session,
             exchange_webrtc_sdp,
+            call_brain_tool,
             set_click_through,
             show_overlay,
             hide_overlay,
@@ -511,6 +549,8 @@ mod tests {
         assert!(is_safe_url("https://meet.google.com/abc-defg-hij"));
         assert!(is_safe_url("https://lms.telkomuniversity.ac.id/my/"));
         assert!(is_safe_url("https://us05web.zoom.us/j/12345"));
+        assert!(is_safe_url("https://www.youtube.com"));
+        assert!(is_safe_url("https://youtu.be/dQw4w9WgXcQ"));
         assert!(!is_safe_url("http://evil.example.com/phish"));
         assert!(!is_safe_url("file:///C:/Windows/System32/calc.exe"));
     }

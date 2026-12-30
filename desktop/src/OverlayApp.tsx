@@ -38,6 +38,36 @@ const CORNER_CLASSES: Record<Corner, string> = {
 
 const isTauri = () => Boolean(window.__TAURI_INTERNALS__);
 
+const utf8Decoder = new TextDecoder('utf-8');
+
+async function decodeDataChannelPayload(rawData: unknown): Promise<string | null> {
+  if (typeof rawData === 'string') return rawData;
+  if (rawData instanceof ArrayBuffer) return utf8Decoder.decode(new Uint8Array(rawData));
+  if (ArrayBuffer.isView(rawData)) return utf8Decoder.decode(rawData);
+  if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+    return await rawData.text();
+  }
+  return null;
+}
+
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1200): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      pc.removeEventListener('icegatheringstatechange', onState);
+      resolve();
+    }, timeoutMs);
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') {
+        window.clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
+
 let audioCtx: AudioContext | null = null;
 function playChime(freqs: number[], dur = 0.13) {
   try {
@@ -97,9 +127,12 @@ export function OverlayApp() {
   const speakingRef = useRef<boolean>(speaking);
   const exprRef = useRef<ExprOverride | null>(exprOverride);
   const desiredMicRef = useRef<boolean>(false);
+  const sessionStateRef = useRef<'OFF' | 'CONNECTING' | 'LIVE'>(sessionState);
+  const transcriptsRef = useRef<Map<string, { source: string; text: string }>>(new Map());
   phaseRef.current = phase;
   speakingRef.current = speaking;
   exprRef.current = exprOverride;
+  sessionStateRef.current = sessionState;
 
   const hideFully = useCallback(async () => {
     setVisible(false);
@@ -142,10 +175,12 @@ export function OverlayApp() {
 
   const ensureLiveSession = useCallback(
     async (startUnmuted: boolean) => {
-      if (sessionState === 'LIVE' || sessionState === 'CONNECTING') {
+      desiredMicRef.current = startUnmuted;
+      if (sessionStateRef.current === 'LIVE' || sessionStateRef.current === 'CONNECTING') {
         setMicEnabled(startUnmuted);
         return;
       }
+      sessionStateRef.current = 'CONNECTING';
       setSessionState('CONNECTING');
       wakeOverlay('THINKING', 'Menyambungkan sesi Live PiNiance...');
 
@@ -176,7 +211,7 @@ export function OverlayApp() {
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         mediaStream.getAudioTracks().forEach((t) => {
-          t.enabled = desiredMicRef.current || startUnmuted;
+          t.enabled = desiredMicRef.current;
         });
         streamRef.current = mediaStream;
 
@@ -191,19 +226,34 @@ export function OverlayApp() {
           }
         };
 
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+            sessionStateRef.current = 'OFF';
+            setSessionState('OFF');
+            setSpeaking(false);
+          }
+        };
+
         const handleDataEvent = async (dc: RTCDataChannel, rawData: unknown) => {
           try {
-            const msg = JSON.parse(String(rawData)) as Record<string, unknown>;
+            const decoded = await decodeDataChannelPayload(rawData);
+            if (!decoded) return;
+            const msg = JSON.parse(decoded) as Record<string, unknown>;
             const et = String(msg.event_type || '');
             if (et === 'output.audio.start') {
               setSpeaking(true);
               playChime([523.25, 659.25], 0.11);
               wakeOverlay('SPEAKING', 'PiNiance berbicara...');
             }
-            if (et === 'output.audio.stop' || et === 'output.interrupted') {
+            if (et === 'output.audio.stop') {
               setSpeaking(false);
-              setPhase('IDLE');
-              scheduleAutoHide();
+            }
+            if (et === 'output.interrupted') {
+              setSpeaking(false);
+              if (phaseRef.current !== 'CONFIRM_GATE') {
+                setPhase('IDLE');
+                scheduleAutoHide();
+              }
             }
             if (et === 'interaction.status_update') {
               const st = String(msg.status || '');
@@ -224,8 +274,30 @@ export function OverlayApp() {
               wakeOverlay('IDLE', `Gemini error: ${String(errObj.message || errObj.code || 'unknown')}`);
               scheduleAutoHide();
             }
-            if (et === 'output.transcript.stop' && msg.source === 'model' && typeof msg.text === 'string') {
-              setCaption(msg.text);
+            if (et === 'output.transcript.start') {
+              const tid = String(msg.transcript_id || '');
+              const source = String(msg.source || 'model');
+              if (tid) transcriptsRef.current.set(tid, { source, text: '' });
+            }
+            if (et === 'output.transcript.delta') {
+              const tid = String(msg.transcript_id || '');
+              const chunk = typeof msg.text === 'string' ? msg.text : '';
+              if (tid && chunk) {
+                const cur = transcriptsRef.current.get(tid) || { source: 'model', text: '' };
+                cur.text += chunk;
+                transcriptsRef.current.set(tid, cur);
+                if (cur.source === 'model') {
+                  setCaption(cur.text.trim());
+                }
+              }
+            }
+            if (et === 'output.transcript.stop') {
+              const tid = String(msg.transcript_id || '');
+              const entry = tid ? transcriptsRef.current.get(tid) : undefined;
+              if (entry && entry.source === 'model' && entry.text.trim()) {
+                setCaption(entry.text.trim());
+              }
+              if (tid) transcriptsRef.current.delete(tid);
             }
             if (et === 'function_call') {
               const name = String(msg.name || '');
@@ -249,17 +321,18 @@ export function OverlayApp() {
                   });
                   if (launched.length) toolResult = { ok: true, launched };
                 }
-                scheduleAutoHide();
               } else if (name === 'open_url') {
-                const url = String(args.url || '');
+                const url = String(args.url || '').trim();
                 wakeOverlay('SPEAKING', `Membuka ${url}...`);
                 if (isTauri()) {
                   await invoke('open_url', { url }).catch((e) => {
                     toolResult = { ok: false, error: String(e) };
                     wakeOverlay('IDLE', `URL ditolak: ${String(e)}`);
                   });
+                  if (toolResult.ok !== false) {
+                    toolResult = { ok: true, opened_url: url };
+                  }
                 }
-                scheduleAutoHide();
               } else if (name === 'media_control') {
                 const action = String(args.action || '');
                 wakeOverlay('SPEAKING', `Kontrol media: ${action}`);
@@ -268,7 +341,6 @@ export function OverlayApp() {
                     toolResult = { ok: false, error: String(e) };
                   });
                 }
-                scheduleAutoHide();
               } else if (name === 'power_action') {
                 const action = String(args.action || '');
                 if (isTauri()) {
@@ -293,7 +365,6 @@ export function OverlayApp() {
                     setPendingConfirm({ kind: 'antigravity', label: resObj.message, payload: task });
                     wakeOverlay('CONFIRM_GATE', resObj.message, true);
                   } else if (resObj.status === 'queued_local') {
-                    // Honest feedback instead of staying stuck on THINKING!
                     wakeOverlay('IDLE', resObj.message);
                     scheduleAutoHide();
                   } else {
@@ -302,19 +373,29 @@ export function OverlayApp() {
                   toolResult = resObj;
                 }
               } else {
-                const apiRes = await fetch(`${brainUrl}/api/live/tool-call`, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'X-PiNiance-Secret': apiSecret,
-                  },
-                  body: JSON.stringify({ name, args }),
-                });
-                toolResult = (await apiRes.json().catch(() => ({ ok: apiRes.ok }))) as Record<string, unknown>;
+                if (isTauri()) {
+                  toolResult = await invoke<Record<string, unknown>>('call_brain_tool', {
+                    brainUrl,
+                    apiSecret,
+                    name,
+                    args,
+                  }).catch((e) => ({ ok: false, error: String(e) }));
+                } else {
+                  const apiRes = await fetch(`${brainUrl}/api/live/tool-call`, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-PiNiance-Secret': apiSecret,
+                    },
+                    body: JSON.stringify({ name, args }),
+                  });
+                  toolResult = (await apiRes.json().catch(() => ({ ok: apiRes.ok }))) as Record<string, unknown>;
+                }
               }
 
-              if (dc.readyState === 'open') {
-                dc.send(
+              const activeDc = dc.readyState === 'open' ? dc : dcRef.current;
+              if (activeDc && activeDc.readyState === 'open') {
+                activeDc.send(
                   JSON.stringify({
                     event_type: 'function_result',
                     call_id: callId,
@@ -331,21 +412,26 @@ export function OverlayApp() {
         };
 
         const dc = pc.createDataChannel('events');
+        dc.binaryType = 'arraybuffer';
         dcRef.current = dc;
         dc.onmessage = (ev) => void handleDataEvent(dc, ev.data);
         pc.ondatachannel = (ev) => {
+          ev.channel.binaryType = 'arraybuffer';
+          dcRef.current = ev.channel;
           ev.channel.onmessage = (msgEv) => void handleDataEvent(ev.channel, msgEv.data);
         };
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        await waitForIceGathering(pc, 1200);
+        const offerSdp = pc.localDescription?.sdp || offer.sdp || '';
 
         let answerSdp: string;
         if (isTauri()) {
           answerSdp = await invoke<string>('exchange_webrtc_sdp', {
             interactionId: creds.interaction_id,
             authToken: creds.auth_token,
-            offerSdp: offer.sdp || '',
+            offerSdp,
           });
         } else {
           const sdpRes = await fetch(
@@ -356,7 +442,7 @@ export function OverlayApp() {
                 'Content-Type': 'application/json',
                 'x-goog-api-key': creds.auth_token,
               },
-              body: JSON.stringify({ offer_sdp: offer.sdp }),
+              body: JSON.stringify({ offer_sdp: offerSdp }),
             },
           );
           if (!sdpRes.ok) {
@@ -367,17 +453,19 @@ export function OverlayApp() {
         }
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
+        sessionStateRef.current = 'LIVE';
         setSessionState('LIVE');
-        if (startUnmuted) {
-          wakeOverlay('LISTENING', 'Mendengarkan... (lepas tombol untuk kirim)');
+        if (desiredMicRef.current) {
+          wakeOverlay('LISTENING', 'Mendengarkan, Bos... (lepas tombol untuk kirim)');
         }
       } catch (err) {
+        sessionStateRef.current = 'OFF';
         setSessionState('OFF');
         wakeOverlay('IDLE', `Live Voice belum siap: ${err instanceof Error ? err.message : String(err)}`);
         scheduleAutoHide();
       }
     },
-    [apiSecret, brainUrl, scheduleAutoHide, sessionState, setMicEnabled, wakeOverlay],
+    [apiSecret, brainUrl, scheduleAutoHide, setMicEnabled, wakeOverlay],
   );
 
   // Persistent WebSocket to PiNiance Brain: executes commands spoken from Phone PWA directly on this laptop!

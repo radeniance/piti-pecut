@@ -23,6 +23,36 @@ interface PendingConfirmAction {
 
 type MicMode = 'hold' | 'handsfree';
 
+const utf8Decoder = new TextDecoder('utf-8');
+
+async function decodeDataChannelPayload(rawData: unknown): Promise<string | null> {
+  if (typeof rawData === 'string') return rawData;
+  if (rawData instanceof ArrayBuffer) return utf8Decoder.decode(new Uint8Array(rawData));
+  if (ArrayBuffer.isView(rawData)) return utf8Decoder.decode(rawData);
+  if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+    return await rawData.text();
+  }
+  return null;
+}
+
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1200): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      pc.removeEventListener('icegatheringstatechange', onState);
+      resolve();
+    }, timeoutMs);
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') {
+        window.clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
+
 export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
   const [status, setStatus] = useState<'IDLE' | 'CONNECTING' | 'LIVE' | 'ERROR'>('IDLE');
   const [micMode, setMicMode] = useState<MicMode>('hold');
@@ -45,6 +75,7 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const micModeRef = useRef<MicMode>(micMode);
   const statusRef = useRef(status);
+  const transcriptsRef = useRef<Map<string, { source: string; text: string }>>(new Map());
   micModeRef.current = micMode;
   statusRef.current = status;
 
@@ -128,11 +159,11 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
           }
         };
 
-        const dc = pc.createDataChannel('events');
-        dcRef.current = dc;
-        dc.onmessage = async (ev) => {
+        const handleDataEvent = async (channel: RTCDataChannel, rawData: unknown) => {
           try {
-            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            const decoded = await decodeDataChannelPayload(rawData);
+            if (!decoded) return;
+            const msg = JSON.parse(decoded) as Record<string, unknown>;
             const et = String(msg.event_type || '');
             if (et === 'output.audio.start') {
               setSpeaking(true);
@@ -151,13 +182,51 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
               const errObj = (msg.error as Record<string, unknown>) || {};
               appendLine('System', `Gemini error: ${String(errObj.message || errObj.code || 'unknown')}`);
             }
-            if (et === 'output.transcript.stop' && typeof msg.text === 'string') {
-              appendLine(msg.source === 'user' ? 'Bos' : 'PiNiance', msg.text);
+            if (et === 'output.transcript.start') {
+              const tid = String(msg.transcript_id || '');
+              const source = String(msg.source || 'model');
+              if (tid) transcriptsRef.current.set(tid, { source, text: '' });
+            }
+            if (et === 'output.transcript.delta') {
+              const tid = String(msg.transcript_id || '');
+              const chunk = typeof msg.text === 'string' ? msg.text : '';
+              if (tid && chunk) {
+                const cur = transcriptsRef.current.get(tid) || { source: 'model', text: '' };
+                cur.text += chunk;
+                transcriptsRef.current.set(tid, cur);
+              }
+            }
+            if (et === 'output.transcript.stop') {
+              const tid = String(msg.transcript_id || '');
+              const entry = tid ? transcriptsRef.current.get(tid) : undefined;
+              const finalText = entry?.text.trim() || (typeof msg.text === 'string' ? msg.text.trim() : '');
+              const source = entry?.source || String(msg.source || 'model');
+              if (finalText) {
+                appendLine(source === 'user' ? 'Bos' : 'PiNiance', finalText);
+              }
+              if (tid) transcriptsRef.current.delete(tid);
             }
             if (et === 'function_call') {
               const name = String(msg.name || '');
               const callId = String(msg.call_id || '');
               const args = (msg.arguments as Record<string, unknown>) || {};
+
+              const replyChannel = channel.readyState === 'open' ? channel : dcRef.current;
+              const replyTool = (result: Record<string, unknown>, isError = false) => {
+                if (replyChannel && replyChannel.readyState === 'open') {
+                  replyChannel.send(
+                    JSON.stringify({
+                      event_type: 'function_result',
+                      call_id: callId,
+                      name,
+                      is_error: isError,
+                      result,
+                    }),
+                  );
+                } else {
+                  sendToolResult(callId, name, result, isError);
+                }
+              };
 
               // Live Avatar Expression tool runs locally in browser with 0ms latency!
               if (name === 'set_avatar_expression') {
@@ -166,7 +235,7 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
                 const fx = typeof args.fx === 'string' ? args.fx : 'none';
                 setLiveExpr({ expression: expr, pose, fx });
                 setToolBadge(`expression: ${expr}${pose ? ` · pose: ${pose}` : ''}`);
-                sendToolResult(callId, name, { ok: true, expression: expr });
+                replyTool({ ok: true, expression: expr });
                 return;
               }
 
@@ -188,10 +257,12 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
                   });
                   setLiveExpr({ expression: 'surprised', pose: 'pointUp', fx: 'exclaim' });
                 }
-                sendToolResult(callId, name, res, false);
+                setToolBadge(`${name}: ${String(res.status || 'ok')}`);
+                replyTool(res, res.ok === false);
                 onRefresh();
               } catch (toolErr) {
-                sendToolResult(callId, name, { error: String(toolErr) }, true);
+                setToolBadge(`${name}: error`);
+                replyTool({ ok: false, error: String(toolErr) }, true);
               }
             }
           } catch {
@@ -199,8 +270,20 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
           }
         };
 
+        const dc = pc.createDataChannel('events');
+        dc.binaryType = 'arraybuffer';
+        dcRef.current = dc;
+        dc.onmessage = (ev) => void handleDataEvent(dc, ev.data);
+        pc.ondatachannel = (ev) => {
+          ev.channel.binaryType = 'arraybuffer';
+          dcRef.current = ev.channel;
+          ev.channel.onmessage = (msgEv) => void handleDataEvent(ev.channel, msgEv.data);
+        };
+
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        await waitForIceGathering(pc, 1200);
+        const offerSdp = pc.localDescription?.sdp || offer.sdp || '';
 
         const sdpRes = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(creds.interaction_id)}:webrtc`,
@@ -210,7 +293,7 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
               'Content-Type': 'application/json',
               'x-goog-api-key': creds.auth_token,
             },
-            body: JSON.stringify({ offer_sdp: offer.sdp }),
+            body: JSON.stringify({ offer_sdp: offerSdp }),
           },
         );
         if (!sdpRes.ok) {
