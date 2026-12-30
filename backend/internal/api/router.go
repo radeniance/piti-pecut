@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +25,11 @@ import (
 	"github.com/radeniance/piti-pecut/backend/internal/watcher"
 )
 
+// TextNotifier delivers plain status notifications (e.g. Telegram Bot) for async task completion.
+type TextNotifier interface {
+	SendText(ctx context.Context, text string) error
+}
+
 // Server wires all HTTP REST, OAuth2, Webhook, and WebSocket endpoints for PiNiance Brain.
 type Server struct {
 	cfg        *config.Config
@@ -28,6 +37,8 @@ type Server struct {
 	authMgr    *googleauth.Manager
 	aiSvc      *ai.Service
 	gmail      *watcher.GmailWatcher
+	calendar   *watcher.CalendarWatcher
+	notifier   TextNotifier
 	engine     *escalation.Engine
 	twilio     *voice.TwilioService
 	hub        *Hub
@@ -60,6 +71,14 @@ func NewServer(
 	}
 }
 
+func (s *Server) AttachCalendar(cal *watcher.CalendarWatcher) {
+	s.calendar = cal
+}
+
+func (s *Server) AttachNotifier(n TextNotifier) {
+	s.notifier = n
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -90,6 +109,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/drafts/{id}/confirm", s.requireSecret(http.HandlerFunc(s.handleConfirmDraft)))
 	mux.Handle("POST /api/live/session", s.requireSecret(http.HandlerFunc(s.handleCreateLiveSession)))
 	mux.Handle("POST /api/live/tool-call", s.requireSecret(http.HandlerFunc(s.handleLiveToolCall)))
+	mux.Handle("POST /api/antigravity/report", s.requireSecret(http.HandlerFunc(s.handleAntigravityReport)))
+
+	// Serve compiled static PWA directly on Backend port for daily-driver single-process ergonomics.
+	if distDir := resolveStaticDistDir(s.cfg.FrontendDistDir); distDir != "" {
+		mux.Handle("/", spaFileServer(distDir))
+	}
 
 	return s.corsMiddleware(mux)
 }
@@ -699,6 +724,34 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"message": "Confirmed power_action dispatched to laptop companion.",
 		})
 
+	case "get_today_schedule":
+		hours := 24
+		if hFloat, ok := req.Args["hours"].(float64); ok && int(hFloat) > 0 {
+			hours = int(hFloat)
+			if hours > 72 {
+				hours = 72
+			}
+		}
+		items, _ := s.store.ListTrackedItems(r.Context(), 25)
+		var upcoming []watcher.UpcomingEvent
+		calLinked := false
+		if s.calendar != nil && s.authMgr != nil && s.authMgr.Enabled() {
+			if evs, err := s.calendar.ListUpcomingEvents(r.Context(), hours); err == nil {
+				upcoming = evs
+				calLinked = true
+			}
+		}
+		nowLoc := time.Now().In(s.cfg.Location)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"timezone":         s.cfg.Timezone,
+			"now_local":        nowLoc.Format("Mon, 02 Jan 2006 15:04 WIB"),
+			"lookahead_hours":  hours,
+			"google_connected": calLinked,
+			"calendar_events":  nonNilSlice(upcoming),
+			"tracked_items":    nonNilSlice(items),
+		})
+
 	case "delegate_to_antigravity":
 		task, _ := req.Args["task"].(string)
 		task = strings.TrimSpace(task)
@@ -743,6 +796,103 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported tool name")
 	}
+}
+
+// handleAntigravityReport receives async completion summaries from Desktop Overlay's agy CLI runner,
+// persists them to audit logs, broadcasts to PWA, and pushes a clean report to Telegram.
+func (s *Server) handleAntigravityReport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Task    string `json:"task"`
+		OK      bool   `json:"ok"`
+		Summary string `json:"summary"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Task) == "" {
+		writeError(w, http.StatusBadRequest, "task is required")
+		return
+	}
+	task := strings.TrimSpace(req.Task)
+	summary := strings.TrimSpace(req.Summary)
+	if summary == "" {
+		if req.OK {
+			summary = "Tugas selesai tanpa output tambahan."
+		} else {
+			summary = "Tugas gagal dijalankan oleh Antigravity CLI."
+		}
+	}
+	if len(summary) > 1200 {
+		summary = summary[:1200] + "..."
+	}
+
+	action := "ANTIGRAVITY_TASK_COMPLETED"
+	icon := "✅"
+	statusLabel := "Selesai"
+	if !req.OK {
+		action = "ANTIGRAVITY_TASK_FAILED"
+		icon = "⚠️"
+		statusLabel = "Gagal"
+	}
+
+	_ = s.store.AppendLog(r.Context(), nil, action, map[string]any{
+		"task":    task,
+		"ok":      req.OK,
+		"summary": summary,
+	})
+
+	payload := map[string]any{
+		"task":    task,
+		"ok":      req.OK,
+		"summary": summary,
+	}
+	s.hub.BroadcastEvent("antigravity_result", payload)
+
+	if s.notifier != nil {
+		msg := fmt.Sprintf("%s Antigravity %s\nTugas: %s\n\nHasil:\n%s", icon, statusLabel, task, summary)
+		go func() {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = s.notifier.SendText(notifyCtx, msg)
+		}()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"logged":  action,
+		"notified": s.notifier != nil,
+	})
+}
+
+func resolveStaticDistDir(configured string) string {
+	dir := strings.TrimSpace(configured)
+	if dir == "" {
+		return ""
+	}
+	idx := filepath.Join(dir, "index.html")
+	if info, err := os.Stat(idx); err == nil && !info.IsDir() {
+		return dir
+	}
+	return ""
+}
+
+func spaFileServer(distDir string) http.Handler {
+	fs := http.FileServer(http.Dir(distDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+		if clean == "." || clean == "" {
+			http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
+			return
+		}
+		candidate := filepath.Join(distDir, clean)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		// SPA fallback for client routes
+		http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
+	})
 }
 
 func isWhitelistedApp(name string) bool {

@@ -1,10 +1,11 @@
 use serde::Serialize;
 use std::env;
+use std::path::PathBuf;
 use std::process::Command;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -348,8 +349,55 @@ fn power_action(action: String, confirmed: bool) -> Result<DispatchResponse, Str
     })
 }
 
+/// Locates the local Google Antigravity CLI (`agy.exe`) via explicit env var, standard %LOCALAPPDATA% path, or PATH.
+pub fn resolve_agy_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("AGY_BINARY") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            let standard = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+            if standard.is_file() {
+                return Some(standard);
+            }
+        }
+    }
+
+    if let Some(paths) = env::var_os("PATH") {
+        let exe_name = if cfg!(target_os = "windows") { "agy.exe" } else { "agy" };
+        for dir in env::split_paths(&paths) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+fn summarize_output(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.trim();
+    if cleaned.chars().count() <= max_chars {
+        return cleaned.to_string();
+    }
+    let prefix: String = cleaned.chars().take(max_chars).collect();
+    format!("{prefix}...")
+}
+
 #[tauri::command]
-async fn dispatch_antigravity(task: String, confirmed: bool) -> Result<DispatchResponse, String> {
+async fn dispatch_antigravity(
+    app: AppHandle,
+    task: String,
+    confirmed: bool,
+    brain_url: Option<String>,
+    api_secret: Option<String>,
+) -> Result<DispatchResponse, String> {
     let clean = task.trim();
     if clean.is_empty() {
         return Err("task cannot be empty".into());
@@ -363,13 +411,108 @@ async fn dispatch_antigravity(task: String, confirmed: bool) -> Result<DispatchR
         });
     }
 
+    // Primary bridge: run local `agy.exe --print` asynchronously in background without blocking Live Voice.
+    if let Some(agy_bin) = resolve_agy_binary() {
+        let task_owned = clean.to_string();
+        let brain_base = brain_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://localhost:8090".to_string());
+        let secret = api_secret
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "dev-local-secret".to_string());
+
+        tauri::async_runtime::spawn(async move {
+            let task_for_cmd = task_owned.clone();
+            let bin_for_cmd = agy_bin.clone();
+            let exec_res = tauri::async_runtime::spawn_blocking(move || {
+                let mut cmd = Command::new(&bin_for_cmd);
+                cmd.args([
+                    "--print",
+                    &task_for_cmd,
+                    "--output-format",
+                    "text",
+                    "--print-timeout",
+                    "5m",
+                ]);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
+                cmd.output()
+            })
+            .await;
+
+            let (ok, summary) = match exec_res {
+                Ok(Ok(output)) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if output.status.success() {
+                        let text = if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            "Tugas selesai dieksekusi oleh Antigravity CLI.".to_string()
+                        };
+                        (true, summarize_output(&text, 600))
+                    } else {
+                        let err_txt = if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            format!("agy CLI keluar dengan kode {:?}", output.status.code())
+                        };
+                        (false, summarize_output(&err_txt, 600))
+                    }
+                }
+                Ok(Err(e)) => (false, format!("Gagal menjalankan agy CLI: {e}")),
+                Err(e) => (false, format!("Task agy CLI terhenti: {e}")),
+            };
+
+            // Wake overlay in click-through mode and emit result to frontend UI.
+            if let Some(win) = app.get_webview_window("overlay") {
+                show_overlay_window(&win, true);
+            }
+            let _ = app.emit(
+                "piniance-agy-result",
+                serde_json::json!({
+                    "ok": ok,
+                    "task": task_owned,
+                    "summary": summary,
+                }),
+            );
+
+            // Report completion to PiNiance Brain -> Audit Log + PWA Toast + Telegram Bot push!
+            let report_url = format!("{}/api/antigravity/report", brain_base.trim_end_matches('/'));
+            let client = reqwest::Client::new();
+            let _ = client
+                .post(&report_url)
+                .header("Content-Type", "application/json")
+                .header("X-PiNiance-Secret", secret)
+                .json(&serde_json::json!({
+                    "task": task_owned,
+                    "ok": ok,
+                    "summary": summary,
+                }))
+                .send()
+                .await;
+        });
+
+        return Ok(DispatchResponse {
+            status: "delegated".into(),
+            message: format!("Sip Bos, lagi dikerjain Antigravity lokal via agy CLI: \"{clean}\". Hasilnya nanti langsung muncul di overlay & Telegram."),
+            conversation_id: None,
+        });
+    }
+
+    // Legacy fallback: direct Antigravity Language Server HTTP RPC when env vars are present.
     let ls_addr = env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
     let csrf = env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
     if ls_addr.is_empty() || csrf.is_empty() {
         return Ok(DispatchResponse {
             status: "queued_local".into(),
             message: format!(
-                "Perintah dicatat (set ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_TOKEN untuk auto-spawn Antigravity): \"{clean}\""
+                "agy.exe belum ditemukan di PATH atau %LOCALAPPDATA%\\agy\\bin\\agy.exe. Perintah ditahan: \"{clean}\""
             ),
             conversation_id: None,
         });
@@ -493,7 +636,7 @@ pub fn run() {
                         #[cfg(target_os = "windows")]
                         {
                             let _ = Command::new("cmd")
-                                .args(["/C", "start", "", "http://localhost:5173"])
+                                .args(["/C", "start", "", "http://localhost:8090"])
                                 .spawn();
                         }
                     }
@@ -560,5 +703,13 @@ mod tests {
         let res = power_action("sleep".into(), false).unwrap();
         assert_eq!(res.status, "confirmation_required");
         assert!(power_action("format".into(), true).is_err());
+    }
+
+    #[test]
+    fn test_summarize_output_utf8_safe() {
+        let short = summarize_output("  Halo Bos  ", 20);
+        assert_eq!(short, "Halo Bos");
+        let long = summarize_output("🚀✅🔥🎉🌟", 3);
+        assert_eq!(long, "🚀✅🔥...");
     }
 }

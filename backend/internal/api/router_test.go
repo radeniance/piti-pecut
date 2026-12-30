@@ -8,7 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,5 +191,89 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 	_ = json.NewDecoder(pwrRes.Body).Decode(&pwrOut)
 	if pwrOut["status"] != "confirmation_required" {
 		t.Fatalf("expected power_action sleep to require confirmation, got %+v", pwrOut)
+	}
+
+	// 9. get_today_schedule live tool returns tracked items + local WIB timestamp
+	schedRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "get_today_schedule",
+		"args": map[string]any{"hours": 24},
+	})
+	defer schedRes.Body.Close()
+	var schedOut map[string]any
+	_ = json.NewDecoder(schedRes.Body).Decode(&schedOut)
+	if schedRes.StatusCode != http.StatusOK || schedOut["ok"] != true {
+		t.Fatalf("expected get_today_schedule ok=true, got %d %+v", schedRes.StatusCode, schedOut)
+	}
+
+	// 10. Antigravity completion report logs and pushes notification
+	fakeTG := &stubNotifier{}
+	srv.AttachNotifier(fakeTG)
+	repRes := doReq(http.MethodPost, "/api/antigravity/report", map[string]any{
+		"task":    "cek status git piti-pecut",
+		"ok":      true,
+		"summary": "Branch main bersih, 0 file untracked.",
+	})
+	defer repRes.Body.Close()
+	if repRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on antigravity report, got %d", repRes.StatusCode)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if fakeTG.Count() != 1 || !strings.Contains(fakeTG.Last(), "Branch main bersih") {
+		t.Fatalf("expected Telegram notification with summary, got count=%d last=%q", fakeTG.Count(), fakeTG.Last())
+	}
+}
+
+type stubNotifier struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (s *stubNotifier) SendText(_ context.Context, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.msgs = append(s.msgs, text)
+	return nil
+}
+
+func (s *stubNotifier) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.msgs)
+}
+
+func (s *stubNotifier) Last() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.msgs) == 0 {
+		return ""
+	}
+	return s.msgs[len(s.msgs)-1]
+}
+
+func TestStaticPWAServing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>PiNiance SPA</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		APISecret:       "test-secret",
+		FrontendDistDir: dir,
+		Location:        time.FixedZone("WIB", 7*3600),
+	}
+	store := db.NewMemoryStore()
+	hub := NewHub(store, logger)
+	srv := NewServer(cfg, store, googleauth.NewManager(cfg, store), nil, nil, nil, nil, hub, logger)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "PiNiance SPA") {
+		t.Fatalf("expected static index.html, got %d %q", resp.StatusCode, string(body))
 	}
 }

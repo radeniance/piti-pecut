@@ -64,7 +64,7 @@ func main() {
 	tgBot.AttachEngine(engine)
 	twilioSvc.AttachEngine(engine)
 
-	calWatcher := watcher.NewCalendarWatcher(authMgr, store, logger)
+	calWatcher := watcher.NewCalendarWatcher(authMgr, store, aiSvc, logger)
 	gmailWatcher := watcher.NewGmailWatcher(authMgr, store, aiSvc, logger)
 
 	// Start background goroutines (Telegram polling, Escalation ticker, Calendar/Gmail watchers)
@@ -89,6 +89,8 @@ func main() {
 	})
 
 	srv := api.NewServer(cfg, store, authMgr, aiSvc, gmailWatcher, engine, twilioSvc, hub, logger)
+	srv.AttachCalendar(calWatcher)
+	srv.AttachNotifier(tgBot)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

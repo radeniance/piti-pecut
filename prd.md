@@ -1,9 +1,9 @@
-# Product Requirement Document (PRD v3): PiNiance (Pecut Piti)
+# Product Requirement Document (PRD v4): PiNiance (Pecut Piti)
 
 ## 1. Product Overview
-**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Mobile-First Vite + React PWA (`frontend/`), a native Tauri v2 Windows Desktop Overlay (`desktop/`), and Google Antigravity integration. PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, controls whitelisted Windows apps/media instantly via live voice, and delegates heavy tasks to local Antigravity.
+**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Mobile-First Vite + React PWA (`frontend/`), a native Tauri v2 Windows Desktop Overlay (`desktop/`), and local Google Antigravity (`agy` CLI) delegation. PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy tasks asynchronously via local `agy` CLI with completion reports to Overlay and Telegram.
 
-*(Note: Paid/unofficial phone & messaging add-ons — Twilio Voice PSTN and WhatsApp `whatsmeow` — are intentionally deferred to Phase 3 so Phase 2 stays 100% Rp0 operational while perfecting core UX, voice persona, expressions, and laptop control.)*
+*(Parked for later phases: Twilio Voice PSTN + WhatsApp `whatsmeow` -> Phase 3; Wake-on-LAN -> Phase 4; SkyDive / Computer Use vision-click loop + pink visual cursor -> Phase 5.)*
 
 ---
 
@@ -11,56 +11,63 @@
 
 1. **PiNiance Brain (`backend/` - Golang 1.24, default local port `8090`):**
    - Pure Golang REST API + WebSocket server backed by **Supabase PostgreSQL** (`bigint identity` PKs, partial indexes, RLS enabled).
-   - Manages Google OAuth2 watchers (Google Calendar hybrid filter & Gmail primary triage), 3-tier Telegram Bot escalation notifications, adaptive reply drafting (mandatory send confirmation), persisted **voice & persona settings** (`voice_name`, `persona_prompt`), and **Gemini Live (`gemini-live-1`, `v1beta`)** ephemeral `auth_tokens` minting.
+   - Serves the compiled static Frontend PWA (`frontend/dist`) directly on `http://localhost:8090` for daily-driver single-process ergonomics (while preserving Vite dev server `:5173` for UI development).
+   - Manages Google OAuth2 watchers (**3-Layer Natural Calendar Intelligence** & Gmail primary triage), 3-tier Telegram Bot escalation notifications, Antigravity completion reporting (`POST /api/antigravity/report`), adaptive reply drafting (mandatory send confirmation), persisted **voice & persona settings** (`voice_name`, `persona_prompt`), and **Gemini Live (`gemini-live-1`, `v1beta`)** ephemeral `auth_tokens` minting.
 2. **PiNiance Mobile-First PWA (`frontend/` - Vite + React 19 + TypeScript + Tailwind v4):**
    - **Soft Minimalist Rounded UI:** Unified `rounded-3xl` / `rounded-2xl` / pill geometry, calm dark & light palettes, zero debug/test clutter.
    - **Body-as-Hold-to-Talk Stage:** On mobile and desktop, **pressing & holding PiNiance's `RadenianceRig` body** acts directly as the tactile Hold-to-Talk control (soft squish-bounce, Sakura Pink `#EE6B98` -> Sky Cyan `#3EB4D4` breathing aura, Web Audio ping feedback, plus `Space` hold and 1-click **Hands-Free Live** toggle).
-   - **Audio Notification Chimes:** Synthesized Web Audio notification chimes + floating top toast banners whenever a new escalation alert arrives over WebSocket (paired with Telegram Bot push alerts with custom ringtone on Android).
+   - **Audio Notification Chimes:** Synthesized Web Audio notification chimes + floating top toast banners whenever an escalation alert or Antigravity completion report arrives over WebSocket.
    - **Voice & Persona Studio (in Settings):** Live dropdown to switch male studio voices (`Puck`, `Zubenelgenubi`, `Fenrir`, `Charon`, `Orus`) and customize the Jarvis-satire persona prompt without editing code.
 3. **PiNiance Desktop Overlay (`desktop/` - Tauri v2, Rust + WebView2, Windows):**
-   - Hidden-by-default (`visible: false`) click-through transparent companion (~20-40 MB RAM) with embedded `dist` assets (`custom-protocol`).
+   - Hidden-by-default (`visible: false`) click-through transparent companion (~40-80 MB RAM) with embedded `dist` assets (`custom-protocol`).
    - Subtle click-through Sakura Pink -> Sky Cyan edge aura active ONLY while `LISTENING` or `SPEAKING`, plus Snap-to-Corner (`Alt+Click`) `RadenianceRig` card that auto-hides after idle.
    - Global **Hold-to-Talk** (`Ctrl+Shift+Space`) + System Tray controls.
-   - **Native Instant Laptop Control Toolkit (Rust):** Executes safe local commands (`open_app`, `open_url`, `media_control`) in `<1s`, gates power commands (`lock`/`sleep`) behind explicit confirmation, and bridges complex tasks to local Antigravity (`ConversationService`).
+   - **Native Instant Laptop Control Toolkit (Rust):** Executes safe local commands (`open_app`, `open_url`, `media_control`) in `<1s`, gates power commands (`lock`/`sleep`) behind explicit confirmation, and bridges complex tasks asynchronously to local **`agy` CLI (`agy.exe --print`)** with completion callbacks back to Overlay + Backend/Telegram.
 
 ---
 
 ## 3. Core Functional Requirements
 
-### 3.1 Male Voice Persona & Live Expression Sync
+### 3.1 Male Voice Persona, Live Expression Sync & Schedule Awareness
 - **Default Voice:** **`Puck`** (male upbeat studio voice on `gemini-live-1`, `id-ID`), switchable at runtime via Settings (`Puck`, `Zubenelgenubi`, `Fenrir`, `Charon`, `Orus`).
-- **Default Persona Style:** Jarvis-inspired companion addressing the user as **"Bos"** using natural **"aku / kamu"** Indonesian mixed with crisp English tech terms, with occasional dry/satirical humor matched to context (never cringey or excessive).
-- **Live Expression Sync (`set_avatar_expression`):** `gemini-live-1` is equipped with a lightweight tool `set_avatar_expression(expression, pose, fx)` mapped directly to `RadenianceRig`'s 10 expressions (`neutral`, `happy`, `laugh`, `deadpan`, `thinking`, `surprised`, `annoyed`, `wink`, `excited`, `worried`), 14 poses, and 8 comic FX (`none`, `question`, `exclaim`, `ok`, `sparkle`, `anger`, `sweat`, `idea`). Expressions update in real time mid-conversation on both PWA and Desktop Overlay.
+- **Default Persona Style:** Jarvis-inspired companion addressing the user as **"Bos"** using natural **"aku / kamu"** Indonesian mixed with crisp English tech terms, with occasional dry/satirical humor matched to context.
+- **Live Expression Sync (`set_avatar_expression`):** Real-time mapping to `RadenianceRig`'s 10 expressions, 14 poses, and 8 comic FX on both PWA and Desktop Overlay.
+- **Live Schedule Awareness (`get_today_schedule`):** PiNiance can read upcoming Google Calendar events (next 24h) + active tracked items directly when Bos asks verbally about today's schedule.
 
 ### 3.2 Persistent Audio-Only Live Voice & Zero Token Waste
 - **Audio-Only Privacy:** Never streams screen/camera frames to `gemini-live-1`.
-- **Single Persistent Session:** Uses `gemini-live-1` (`v1beta` Live Interactions WebRTC) native **automatic idle suspend** (up to 24h connection lifetime, **zero fake silence heartbeats**).
-- **Hold-to-Talk (Default) + Hands-Free Toggle:** Holding PiNiance's body (PWA) or `Ctrl+Shift+Space` (Desktop) unmutes the mic cleanly so thinking pauses (`"eeee..."`) never trigger premature turn cutoffs; releasing mutes immediately (0 audio tokens consumed while idle or waiting for Antigravity).
+- **Single Persistent Session:** Uses `gemini-live-1` (`v1beta` Live Interactions WebRTC with binary DataChannel UTF-8 decoding & streaming `output.transcript.delta` captions) native **automatic idle suspend** (up to 24h connection lifetime, **zero fake silence heartbeats**).
+- **Hold-to-Talk (Default) + Hands-Free Toggle:** Holding PiNiance's body (PWA) or `Ctrl+Shift+Space` (Desktop) unmutes the mic cleanly; releasing mutes immediately.
 
-### 3.3 Instant Whitelisted Laptop Control & Security Boundaries
-- **Auto-Allowed (Instant `<1s` via Rust / WebSocket Broadcast from Phone or Desktop):**
+### 3.3 Instant Whitelisted Laptop Control & Async `agy` CLI Delegation
+- **Auto-Allowed (Instant `<1s` via Rust / WebSocket Broadcast):**
   - `open_app(apps[])`: Launches whitelisted Windows apps (`chrome`, `whatsapp`, `spotify`, `vscode`, `discord`, `explorer`, `notepad`, `terminal`, `calculator`).
-  - `open_url(url)`: Opens allowlisted HTTPS URLs (Google Meet, Zoom, Teams, CeLOE LMS, GitHub, Google Drive/Calendar/Gmail, YouTube, localhost).
+  - `open_url(url)`: Opens allowlisted HTTPS URLs (Google Meet, Zoom, Teams, CeLOE LMS, GitHub, Google Drive/Docs/Calendar/Gmail, YouTube, Vercel, Supabase, Gemini, localhost).
   - `media_control(action)`: Controls Windows system volume & playback (`volume_up`, `volume_down`, `mute_toggle`, `play_pause`, `next_track`, `prev_track`).
-  - `delegate_to_antigravity(task)` for safe read/research/LMS/Drive shortcut tasks.
+- **Async `agy` CLI Delegation (`delegate_to_antigravity`):**
+  - Auto-discovers `agy.exe` (`PATH` or `%LOCALAPPDATA%\agy\bin\agy.exe`), runs `agy.exe --print "<task>" --output-format text --print-timeout 5m` asynchronously in background (never blocks Gemini Live voice, never passes `--dangerously-skip-permissions`).
+  - On completion, wakes Desktop Overlay with a chime + concise summary AND reports to Backend (`POST /api/antigravity/report`) for Supabase Audit Logs + Telegram Bot push notification.
 - **Confirmation-Gated (Never Auto-Executed):**
   - `power_action("lock" | "sleep")`
   - Sending external emails (`gmail.messages.send`) or messages
   - Deleting/overwriting local files, shutdown/restart, or arbitrary shell commands.
 
-### 3.4 Inbound Monitoring, Audio Alerts & Escalation (Rp0 Core)
-- **Google Calendar (Hybrid Filter):** Tracks `[PECUT]`, `[EMERGENCY]`, or online meeting URLs (Meet/Zoom/Teams).
+### 3.4 Natural 3-Layer Calendar Intelligence & Inbound Monitoring (Rp0 Core)
+- **Google Calendar (3-Layer Natural Context Filter — No Mandatory `[PECUT]` Tag!):**
+  - **Layer 1 (Zero-Token Rules):** Auto-skip all-day events or titles containing `[SKIP]`/`[IGNORE]`; auto-track events with online meeting URLs (Meet/Zoom/Teams) or explicit `[PECUT]`/`[EMERGENCY]` tags.
+  - **Layer 2 (Cached Natural AI Triage):** Normal timed events without links are evaluated **once per event revision (`id:updated`)** using `gemini-helium` (with deterministic fallback) to understand whether the event is an important commitment (class, lab/praktikum, deadline, interview, meeting) vs routine/casual note (gym, chores, casual reminder) — zero repeated token waste across polls!
+  - **Layer 3 (On-Demand Voice Read):** `get_today_schedule` reads the full upcoming 24h Calendar + tracked items on demand.
 - **Gmail (Official OAuth2):** Deterministic pre-filter + `gemini-helium` urgency triage + adaptive tone reply drafting (`FORMAL_ACADEMIC`, `FORMAL_BUSINESS`, `CASUAL_POLITE`) with mandatory confirmation gate.
-- **Alerts & Sound:** Dispatches Telegram Bot inline-button alerts (Android custom notification ringtone + `[Live Voice PiNiance]` link) AND real-time WebSocket events triggering Web Audio chimes + floating banners in PWA & Desktop Overlay.
+- **Alerts & Sound:** Dispatches Telegram Bot inline-button alerts AND real-time WebSocket events triggering Web Audio chimes + floating banners in PWA & Desktop Overlay.
 
 ---
 
 ## 4. Phased Delivery Roadmap
-- **Phase 1 & 2 (Baseline Complete):** Go Brain (`backend/`), Supabase Postgres, Google Calendar/Gmail OAuth2, Telegram Bot, Soft Minimalist PWA (`frontend/`), and native Tauri v2 Desktop Overlay (`desktop/`).
-- **Phase 2C (Current Focus — Rp0 Design, Persona, Expressions & Laptop Control):**
-  - Switch default voice to **`Puck`** (male) + persist `voice_name` & `persona_prompt` in Supabase (`002_persona_settings.sql`) with Jarvis-satire ("Bos") default and Settings Voice/Persona Picker.
-  - Add **`set_avatar_expression`**, **`open_app`**, **`open_url`**, **`media_control`**, and gated **`power_action`** tools across `backend/`, `frontend/`, and `desktop/` (allowing voice from either Phone PWA or Desktop Overlay to control the laptop in real time over WebSocket!).
-  - Upgrade Mobile/Web PWA Live Voice to **Body-as-Hold-to-Talk** (`RadenianceAvatar` interactive press-hold with squish-bounce, aura, and Web Audio chimes) + floating audio notification toast banners.
-  - Recompile `piniance-desktop.exe` (`--features custom-protocol`) with full whitelisted Windows app launcher, media keys, and gated sleep/lock commands.
-- **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` (Read-Only watcher + Confirm-before-send) + 24/7 VPS deployment.
-- **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet + full remote sleep/wake lifecycle.
+- **Phase 1, 2, 2C (Complete):** Go Brain (`backend/`), Supabase Postgres, Google Calendar/Gmail OAuth2, Telegram Bot, Soft Minimalist PWA (`frontend/`), native Tauri v2 Desktop Overlay (`desktop/`), male `Puck` voice, live `RadenianceRig` expressions, binary WebRTC DataChannel decoding, and whitelisted laptop control.
+- **Phase 2D (Current — "Jarvis Is Real"):**
+  - Async `agy.exe` CLI bridge (`piniance-desktop.exe` -> local Antigravity) with Overlay + Telegram completion reporting.
+  - 3-Layer Natural Calendar Context Understanding (cached `gemini-helium`, zero mandatory `[PECUT]` tags) + `get_today_schedule` live voice tool.
+  - Single-process static PWA serving from Backend Go (`http://localhost:8090`) + one-click PowerShell daily launcher (`scripts/start-piniance.ps1`).
+- **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
+- **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
+- **Phase 5 (Future / Vision Automation):** SkyDive-style Computer Use vision-click loop + pink visual PiNiance cursor for native desktop GUI control.

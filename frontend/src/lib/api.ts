@@ -11,10 +11,16 @@ const LS_BASE = 'piniance_api_base';
 const LS_SECRET = 'piniance_api_secret';
 
 export function getApiConfig(): { baseUrl: string; secret: string } {
+  const defaultOrigin =
+    typeof window !== 'undefined' &&
+    window.location.origin.startsWith('http') &&
+    window.location.port !== '5173'
+      ? window.location.origin
+      : 'http://localhost:8090';
   const baseUrl = (
     localStorage.getItem(LS_BASE) ||
     import.meta.env.VITE_API_BASE_URL ||
-    'http://localhost:8090'
+    defaultOrigin
   ).replace(/\/+$/, '');
   const secret =
     localStorage.getItem(LS_SECRET) ||

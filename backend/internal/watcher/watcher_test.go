@@ -10,10 +10,17 @@ import (
 func TestEvaluateCalendarEvent_HybridFilter(t *testing.T) {
 	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
 
-	t.Run("ignores normal gym/study block without tag or meeting link", func(t *testing.T) {
-		dec := EvaluateCalendarEvent("Gym Push Day", "Chest and triceps", "Gym", "", now.Add(2*time.Hour), now)
-		if dec.Track {
-			t.Fatalf("expected normal gym event to be ignored")
+	t.Run("routes untagged future event to cached AI triage instead of hard-dropping", func(t *testing.T) {
+		dec := EvaluateCalendarEvent("Praktikum SAP", "Ruang Lab ERP", "TULT", "", now.Add(2*time.Hour), now)
+		if dec.Track || !dec.NeedsAI {
+			t.Fatalf("expected untagged timed event to set NeedsAI=true, got %+v", dec)
+		}
+	})
+
+	t.Run("explicitly skips [SKIP] or [IGNORE] events with zero AI calls", func(t *testing.T) {
+		dec := EvaluateCalendarEvent("[SKIP] Gym Push Day", "Chest and triceps", "Gym", "", now.Add(2*time.Hour), now)
+		if dec.Track || dec.NeedsAI || !dec.Skipped {
+			t.Fatalf("expected [SKIP] event to be skipped cleanly, got %+v", dec)
 		}
 	})
 

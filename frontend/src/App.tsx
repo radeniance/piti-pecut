@@ -96,6 +96,15 @@ export function App() {
                 window.clearTimeout(toastTimer);
                 toastTimer = window.setTimeout(() => setToast(null), 6500);
               }
+            } else if (msg.type === 'antigravity_result' && msg.payload) {
+              playNotificationChime();
+              const ok = Boolean(msg.payload.ok);
+              setToast({
+                title: ok ? 'Antigravity Selesai' : 'Antigravity Gagal',
+                subtitle: String(msg.payload.summary || msg.payload.task || ''),
+              });
+              window.clearTimeout(toastTimer);
+              toastTimer = window.setTimeout(() => setToast(null), 8000);
             } else if (msg.type === 'call_escalated') {
               playNotificationChime();
             }

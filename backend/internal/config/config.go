@@ -14,6 +14,7 @@ type Config struct {
 	Port                  string
 	PublicBaseURL         string
 	FrontendOrigin        string
+	FrontendDistDir       string
 	APISecret             string
 	Timezone              string
 	Location              *time.Location
@@ -61,6 +62,7 @@ func Load(envFile string) (*Config, error) {
 		Port:                  port,
 		PublicBaseURL:         publicBase,
 		FrontendOrigin:        envOr("FRONTEND_ORIGIN", "http://localhost:5173"),
+		FrontendDistDir:       envOr("FRONTEND_DIST_DIR", "../frontend/dist"),
 		APISecret:             envOr("API_SECRET", "dev-local-secret"),
 		Timezone:              tz,
 		Location:              loc,

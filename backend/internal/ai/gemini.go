@@ -23,6 +23,13 @@ type EmailClassification struct {
 	Reason  string `json:"reason"`
 }
 
+// CalendarClassification holds the natural context verdict for a timed Google Calendar event without explicit tags.
+type CalendarClassification struct {
+	ShouldTrack bool   `json:"should_track"`
+	Urgency     string `json:"urgency"` // NORMAL | URGENT | CRITICAL
+	Reason      string `json:"reason"`
+}
+
 // LiveSessionCredentials contains the Gemini Live v1beta interaction ID and ephemeral WebRTC token.
 type LiveSessionCredentials struct {
 	InteractionID string `json:"interaction_id"`
@@ -128,6 +135,52 @@ Snippet: %s`, sender, subject, snippet)
 	return out, nil
 }
 
+// ClassifyCalendarEvent evaluates whether an untagged timed Calendar event deserves proactive PiNiance tracking.
+// Called at most once per event revision (cached by CalendarWatcher) to keep token usage near zero.
+func (s *Service) ClassifyCalendarEvent(ctx context.Context, title, description, location string, startTime time.Time) (CalendarClassification, error) {
+	if s.client == nil {
+		return heuristicClassifyCalendar(title, description, location), nil
+	}
+
+	prompt := fmt.Sprintf(`You are PiNiance's natural schedule triage engine for a Telkom University Informatics/Engineering student.
+Decide if the timed Google Calendar event below is an important commitment that deserves proactive reminders/escalation, or a routine/casual personal block that should NOT trigger push alerts.
+Return strict JSON with keys: "should_track" (boolean), "urgency" ("NORMAL" | "URGENT" | "CRITICAL"), "reason" (short Indonesian phrase max 10 words).
+
+Rules:
+- should_track = true: lectures/classes, labs/praktikum, exams/UTS/UAS/kuis, deadlines/tubes, meetings/rapat/sync, lecturer consultations/bimbingan, interviews/magang, important appointments/calls.
+- should_track = false: casual gym/workout, sleep/nap, routine chores (cuci baju, makan, minum air), casual gaming/entertainment, personal notes without external commitment.
+- urgency = "CRITICAL" only for exams, interviews, live demos, or urgent deadlines; "URGENT" for classes/meetings/deadlines; "NORMAL" otherwise.
+
+Title: %s
+Description: %s
+Location: %s
+Start Time: %s`, title, description, location, startTime.Format(time.RFC3339))
+
+	cfg := &genai.GenerateContentConfig{
+		ResponseMIMEType: "application/json",
+		Temperature:      genai.Ptr[float32](0.1),
+	}
+
+	resp, err := s.client.Models.GenerateContent(ctx, s.cfg.GeminiClassifierModel, genai.Text(prompt), cfg)
+	if err != nil {
+		return heuristicClassifyCalendar(title, description, location), fmt.Errorf("gemini calendar classify fallback: %w", err)
+	}
+
+	raw := strings.TrimSpace(resp.Text())
+	var out CalendarClassification
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return heuristicClassifyCalendar(title, description, location), nil
+	}
+	out.Urgency = strings.ToUpper(strings.TrimSpace(out.Urgency))
+	if out.Urgency != "CRITICAL" && out.Urgency != "URGENT" && out.Urgency != "NORMAL" {
+		out.Urgency = "NORMAL"
+	}
+	if strings.TrimSpace(out.Reason) == "" {
+		out.Reason = "Evaluasi konteks jadwal otomatis"
+	}
+	return out, nil
+}
+
 // DraftAdaptiveReply transforms casual voice/text instructions into a tone-appropriate email reply.
 // IMPORTANT: This NEVER sends the email; the caller must persist and wait for explicit user confirmation.
 func (s *Service) DraftAdaptiveReply(ctx context.Context, sender, subject, originalSnippet, userInstruction string) (domain.DraftTone, string, error) {
@@ -194,6 +247,7 @@ Batasan & Kontrol Laptop:
 - Kamu terhubung audio-only (tidak melihat layar laptop Bos secara langsung).
 - Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
 - Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, dll), panggil tool open_url.
+- Untuk mengecek jadwal atau agenda Bos hari ini / 24 jam ke depan dari Google Calendar dan daftar pantauan, panggil tool get_today_schedule.
 - Untuk kontrol volume/musik, panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
 - Untuk tugas kompleks di laptop/browser (cek modul LMS, rapihin Drive, cek error repo/email), panggil delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Bos.
@@ -372,6 +426,20 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 			},
 			{
 				"type":        "function",
+				"name":        "get_today_schedule",
+				"description": "Fetch Bos's upcoming Google Calendar schedule (next 24 hours) and active tracked reminders so you can answer schedule questions naturally.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"hours": map[string]any{
+							"type":        "integer",
+							"description": "Optional lookahead window in hours (default 24, max 72).",
+						},
+					},
+				},
+			},
+			{
+				"type":        "function",
 				"name":        "delegate_to_antigravity",
 				"description": "Delegate heavy workstation, browser, LMS, Drive, or coding tasks to local Antigravity on Bos's laptop.",
 				"parameters": map[string]any{
@@ -489,6 +557,59 @@ func heuristicClassifyEmail(sender, subject, snippet string) EmailClassification
 		Urgency: "NORMAL",
 		Summary: subject,
 		Reason:  "No urgent/critical signals detected",
+	}
+}
+
+func heuristicClassifyCalendar(title, description, location string) CalendarClassification {
+	combined := strings.ToLower(title + " " + description + " " + location)
+
+	casualKeywords := []string{
+		"gym", "workout", "push day", "pull day", "leg day",
+		"tidur", "sleep", "nap", "makan", "minum air", "cuci baju",
+		"nonton", "gaming", "main game", "santai", "belanja",
+	}
+	for _, kw := range casualKeywords {
+		if strings.Contains(combined, kw) {
+			return CalendarClassification{
+				ShouldTrack: false,
+				Urgency:     "NORMAL",
+				Reason:      "Aktivitas personal rutin: " + kw,
+			}
+		}
+	}
+
+	criticalKeywords := []string{
+		"ujian", "uts", "uas", "exam", "interview", "sidang", "demo proyek", "presentasi",
+	}
+	for _, kw := range criticalKeywords {
+		if strings.Contains(combined, kw) {
+			return CalendarClassification{
+				ShouldTrack: true,
+				Urgency:     "CRITICAL",
+				Reason:      "Agenda krusial terdeteksi: " + kw,
+			}
+		}
+	}
+
+	importantKeywords := []string{
+		"praktikum", "kuliah", "kelas", "matkul", "dosen", "bimbingan",
+		"deadline", "tubes", "tugas", "kuis", "quiz", "meeting", "rapat",
+		"sync", "standup", "call", "magang", "seminar", "workshop", "telkom",
+	}
+	for _, kw := range importantKeywords {
+		if strings.Contains(combined, kw) {
+			return CalendarClassification{
+				ShouldTrack: true,
+				Urgency:     "URGENT",
+				Reason:      "Komitmen jadwal terdeteksi: " + kw,
+			}
+		}
+	}
+
+	return CalendarClassification{
+		ShouldTrack: false,
+		Urgency:     "NORMAL",
+		Reason:      "Tidak ada sinyal komitmen penting",
 	}
 }
 

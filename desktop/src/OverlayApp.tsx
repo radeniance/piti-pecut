@@ -360,6 +360,8 @@ export function OverlayApp() {
                   const resObj = await invoke<{ status: string; message: string }>('dispatch_antigravity', {
                     task,
                     confirmed: false,
+                    brainUrl,
+                    apiSecret,
                   });
                   if (resObj.status === 'confirmation_required') {
                     setPendingConfirm({ kind: 'antigravity', label: resObj.message, payload: task });
@@ -368,7 +370,9 @@ export function OverlayApp() {
                     wakeOverlay('IDLE', resObj.message);
                     scheduleAutoHide();
                   } else {
-                    wakeOverlay('THINKING', `Diteruskan ke Antigravity: ${task}`);
+                    setExprOverride({ expression: 'thinking', pose: 'chinThink', fx: 'idea' });
+                    wakeOverlay('THINKING', `Antigravity sedang kerja: ${task}`);
+                    scheduleAutoHide();
                   }
                   toolResult = resObj;
                 }
@@ -508,11 +512,14 @@ export function OverlayApp() {
             wakeOverlay('SPEAKING', `Menjalankan ${String(p.action)} laptop, Bos...`);
             if (isTauri()) await invoke('power_action', { action: String(p.action), confirmed: true }).catch(() => undefined);
           } else if (msg.type === 'delegate_antigravity' && p.task) {
-            wakeOverlay('THINKING', `Menjalankan via Antigravity: ${String(p.task)}`);
+            setExprOverride({ expression: 'thinking', pose: 'chinThink', fx: 'idea' });
+            wakeOverlay('THINKING', `Antigravity sedang kerja: ${String(p.task)}`);
             if (isTauri()) {
               await invoke('dispatch_antigravity', {
                 task: String(p.task),
                 confirmed: Boolean(p.confirmed),
+                brainUrl,
+                apiSecret,
               }).catch(() => undefined);
             }
             scheduleAutoHide();
@@ -543,6 +550,32 @@ export function OverlayApp() {
     if (!isTauri()) return;
     let unlistenHotkey: (() => void) | undefined;
     let unlistenTray: (() => void) | undefined;
+    let unlistenAgy: (() => void) | undefined;
+
+    void listen<{ ok: boolean; task: string; summary: string }>('piniance-agy-result', (ev) => {
+      const ok = Boolean(ev.payload.ok);
+      playChime(ok ? [523.25, 659.25, 783.99] : [330, 261.63], 0.14);
+      setExprOverride(
+        ok
+          ? { expression: 'wink', pose: 'okSign', fx: 'sparkle' }
+          : { expression: 'worried', pose: 'shrug', fx: 'sweat' },
+      );
+      wakeOverlay(
+        'IDLE',
+        ok
+          ? `Antigravity selesai: ${ev.payload.summary || ev.payload.task}`
+          : `Antigravity gagal: ${ev.payload.summary || ev.payload.task}`,
+        false,
+      );
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = window.setTimeout(() => {
+        if (phaseRef.current === 'IDLE' && !speakingRef.current) {
+          void hideFully();
+        }
+      }, 8500);
+    }).then((fn) => {
+      unlistenAgy = fn;
+    });
 
     void listen<{ state: string }>('piniance-hotkey', (ev) => {
       if (ev.payload.state === 'pressed') {
@@ -590,6 +623,7 @@ export function OverlayApp() {
     return () => {
       unlistenHotkey?.();
       unlistenTray?.();
+      unlistenAgy?.();
     };
   }, [ensureLiveSession, hideFully, micMode, scheduleAutoHide, sessionState, setMicEnabled, wakeOverlay]);
 
@@ -660,7 +694,12 @@ export function OverlayApp() {
       if (req.kind === 'power') {
         await invoke('power_action', { action: req.payload, confirmed: true }).catch(() => undefined);
       } else {
-        await invoke('dispatch_antigravity', { task: req.payload, confirmed: true }).catch(() => undefined);
+        await invoke('dispatch_antigravity', {
+          task: req.payload,
+          confirmed: true,
+          brainUrl,
+          apiSecret,
+        }).catch(() => undefined);
       }
     }
     setPhase('IDLE');
