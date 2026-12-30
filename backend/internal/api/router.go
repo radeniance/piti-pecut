@@ -603,13 +603,22 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "no whitelisted apps provided")
 			return
 		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"apps":    apps,
+				"message": "Desktop Overlay (piniance-desktop.exe) belum aktif/terhubung. Minta Bos jalankan piniance-desktop.exe dulu.",
+			})
+			return
+		}
 		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_OPEN_APP", map[string]any{"apps": apps})
 		s.hub.BroadcastEvent("laptop_open_app", map[string]any{"apps": apps})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"status":  "executed",
 			"apps":    apps,
-			"message": "Sent open_app command to laptop companion.",
+			"message": "Perintah open_app dikirim ke Desktop Overlay yang aktif.",
 		})
 
 	case "open_url":
@@ -620,12 +629,17 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_OPEN_URL", map[string]any{"url": targetURL})
-		s.hub.BroadcastEvent("laptop_open_url", map[string]any{"url": targetURL})
+		agentOnline := s.hub.HasOnlineAgent()
+		if agentOnline {
+			s.hub.BroadcastEvent("laptop_open_url", map[string]any{"url": targetURL})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"status":  "executed",
-			"url":     targetURL,
-			"message": "Sent open_url command to laptop companion.",
+			"ok":               true,
+			"status":           "executed",
+			"url":              targetURL,
+			"agent_online":     agentOnline,
+			"open_in_browser":  !agentOnline,
+			"message":          "URL disiapkan untuk dibuka.",
 		})
 
 	case "media_control":
@@ -637,6 +651,14 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 		}
 		if !allowedMedia[action] {
 			writeError(w, http.StatusBadRequest, "unsupported media action")
+			return
+		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"message": "Desktop Overlay (piniance-desktop.exe) belum aktif, tidak bisa kontrol media laptop.",
+			})
 			return
 		}
 		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_MEDIA_CONTROL", map[string]any{"action": action})
@@ -694,6 +716,15 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 				"requires_confirmation": true,
 				"message":               "Destructive or external-send task blocked until Mandor explicitly confirms.",
 				"task":                  task,
+			})
+			return
+		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"task":    task,
+				"message": "Desktop Overlay (piniance-desktop.exe) belum aktif, sehingga tidak bisa meneruskan tugas ke Antigravity lokal.",
 			})
 			return
 		}
@@ -787,7 +818,12 @@ func (s *Server) requireSecret(next http.Handler) http.Handler {
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && (origin == s.cfg.FrontendOrigin || strings.HasPrefix(origin, "http://localhost:")) {
+		if origin != "" && (origin == s.cfg.FrontendOrigin ||
+			strings.HasPrefix(origin, "http://localhost:") ||
+			strings.HasPrefix(origin, "http://127.0.0.1:") ||
+			origin == "http://tauri.localhost" ||
+			origin == "https://tauri.localhost" ||
+			origin == "tauri://localhost") {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-PiNiance-Secret")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")

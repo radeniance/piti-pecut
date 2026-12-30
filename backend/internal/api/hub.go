@@ -138,3 +138,10 @@ func (h *Hub) countRoleLocked(role string) int {
 	}
 	return n
 }
+
+// HasOnlineAgent reports whether at least one Desktop Overlay / Laptop Agent is currently connected via WS.
+func (h *Hub) HasOnlineAgent() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.countRoleLocked("agent") > 0
+}

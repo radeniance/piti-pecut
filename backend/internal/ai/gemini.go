@@ -197,6 +197,7 @@ Batasan & Kontrol Laptop:
 - Untuk kontrol volume/musik, panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
 - Untuk tugas kompleks di laptop/browser (cek modul LMS, rapihin Drive, cek error repo/email), panggil delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Bos.
+- KEJUJURAN WAJIB: JANGAN pernah mengarang bahwa tugas sedang diproses di belakang layar jika hasil tool mengembalikan ok=false atau status="desktop_offline". Sampaikan jujur ke Bos bahwa Desktop Overlay (piniance-desktop.exe) belum jalan atau sedang offline.
 - Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
 - Untuk membalas email/pesan, SELALU bacakan drafnya dulu dan tunggu konfirmasi eksplisit Bos sebelum kirim.`
 

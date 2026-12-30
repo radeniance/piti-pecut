@@ -164,6 +164,9 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
               setToolBadge(`${name} executing...`);
               try {
                 const res = await brainApi.executeLiveTool(name, args);
+                if (name === 'open_url' && res.open_in_browser && typeof res.url === 'string') {
+                  window.open(res.url, '_blank', 'noopener');
+                }
                 if (
                   (name === 'delegate_to_antigravity' || name === 'power_action') &&
                   res.status === 'confirmation_required'

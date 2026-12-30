@@ -113,7 +113,7 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 		t.Fatalf("expected active_meeting on HOME arrival, got %+v", homeOut)
 	}
 
-	// 6. Live tool delegate_to_antigravity: safe task allowed, destructive task gated
+	// 6. Live tool delegate_to_antigravity: honest desktop_offline when no agent WS connected; destructive still gated
 	safeDel := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
 		"name": "delegate_to_antigravity",
 		"args": map[string]any{"task": "cek modul S4H00 di CeLOE LMS"},
@@ -121,8 +121,8 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 	defer safeDel.Body.Close()
 	var safeOut map[string]any
 	_ = json.NewDecoder(safeDel.Body).Decode(&safeOut)
-	if safeOut["status"] != "delegated" {
-		t.Fatalf("expected safe task to be delegated, got %+v", safeOut)
+	if safeOut["status"] != "desktop_offline" {
+		t.Fatalf("expected honest desktop_offline when no agent connected, got %+v", safeOut)
 	}
 
 	dangerDel := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
@@ -146,14 +146,27 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 200 persona update, got %d", pRes.StatusCode)
 	}
 
-	// 8. Instant whitelisted laptop control tools (open_app, media_control, gated power_action)
+	// 8. Instant whitelisted laptop control tools (honest desktop_offline when no overlay connected, open_url browser fallback, gated power_action)
 	appRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
 		"name": "open_app",
 		"args": map[string]any{"apps": []string{"chrome", "whatsapp"}},
 	})
 	defer appRes.Body.Close()
-	if appRes.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 open_app, got %d", appRes.StatusCode)
+	var appOut map[string]any
+	_ = json.NewDecoder(appRes.Body).Decode(&appOut)
+	if appRes.StatusCode != http.StatusOK || appOut["status"] != "desktop_offline" {
+		t.Fatalf("expected honest desktop_offline for open_app without overlay, got %d %+v", appRes.StatusCode, appOut)
+	}
+
+	urlRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "open_url",
+		"args": map[string]any{"url": "https://www.youtube.com"},
+	})
+	defer urlRes.Body.Close()
+	var urlOut map[string]any
+	_ = json.NewDecoder(urlRes.Body).Decode(&urlOut)
+	if urlRes.StatusCode != http.StatusOK || urlOut["open_in_browser"] != true {
+		t.Fatalf("expected open_url browser fallback when agent offline, got %d %+v", urlRes.StatusCode, urlOut)
 	}
 
 	medRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
