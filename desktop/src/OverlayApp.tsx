@@ -148,19 +148,27 @@ export function OverlayApp() {
       wakeOverlay('THINKING', 'Menyambungkan sesi Live PiNiance...');
 
       try {
-        const res = await fetch(`${brainUrl}/api/live/session`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-PiNiance-Secret': apiSecret,
-          },
-          body: JSON.stringify({ mode: 'desktop_tauri_overlay' }),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-          throw new Error(err.error || `HTTP ${res.status}`);
+        let creds: { interaction_id: string; auth_token: string };
+        if (isTauri()) {
+          creds = await invoke<{ interaction_id: string; auth_token: string }>('create_live_session', {
+            brainUrl,
+            apiSecret,
+          });
+        } else {
+          const res = await fetch(`${brainUrl}/api/live/session`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-PiNiance-Secret': apiSecret,
+            },
+            body: JSON.stringify({ mode: 'desktop_tauri_overlay' }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+            throw new Error(err.error || `HTTP ${res.status}`);
+          }
+          creds = (await res.json()) as { interaction_id: string; auth_token: string };
         }
-        const creds = (await res.json()) as { interaction_id: string; auth_token: string };
 
         const mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -295,22 +303,32 @@ export function OverlayApp() {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        const sdpRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(creds.interaction_id)}:webrtc`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': creds.auth_token,
+        let answerSdp: string;
+        if (isTauri()) {
+          answerSdp = await invoke<string>('exchange_webrtc_sdp', {
+            interactionId: creds.interaction_id,
+            authToken: creds.auth_token,
+            offerSdp: offer.sdp || '',
+          });
+        } else {
+          const sdpRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(creds.interaction_id)}:webrtc`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': creds.auth_token,
+              },
+              body: JSON.stringify({ offer_sdp: offer.sdp }),
             },
-            body: JSON.stringify({ offer_sdp: offer.sdp }),
-          },
-        );
-        if (!sdpRes.ok) {
-          throw new Error(`WebRTC SDP failed (${sdpRes.status})`);
+          );
+          if (!sdpRes.ok) {
+            throw new Error(`WebRTC SDP failed (${sdpRes.status})`);
+          }
+          const parsed = (await sdpRes.json()) as { answer_sdp: string };
+          answerSdp = parsed.answer_sdp;
         }
-        const { answer_sdp } = (await sdpRes.json()) as { answer_sdp: string };
-        await pc.setRemoteDescription({ type: 'answer', sdp: answer_sdp });
+        await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
         setSessionState('LIVE');
         if (startUnmuted) {

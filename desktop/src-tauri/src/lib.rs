@@ -122,6 +122,63 @@ fn hide_overlay_window(win: &WebviewWindow) {
 }
 
 #[tauri::command]
+async fn create_live_session(brain_url: String, api_secret: String) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/live/session", brain_url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("X-PiNiance-Secret", api_secret)
+        .json(&serde_json::json!({ "mode": "desktop_tauri_overlay" }))
+        .send()
+        .await
+        .map_err(|e| format!("brain session request failed: {e}"))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown backend error");
+        return Err(format!("Brain HTTP {status}: {msg}"));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn exchange_webrtc_sdp(
+    interaction_id: String,
+    auth_token: String,
+    offer_sdp: String,
+) -> Result<String, String> {
+    let endpoint = format!(
+        "https://generativelanguage.googleapis.com/v1beta/interactions/{}:webrtc",
+        interaction_id.trim()
+    );
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("x-goog-api-key", auth_token)
+        .json(&serde_json::json!({ "offer_sdp": offer_sdp }))
+        .send()
+        .await
+        .map_err(|e| format!("gemini webrtc sdp request failed: {e}"))?;
+
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Gemini WebRTC HTTP {status}: {raw}"));
+    }
+    let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    json.get("answer_sdp")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "missing answer_sdp in Gemini response".to_string())
+}
+
+#[tauri::command]
 fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
     window.set_focusable(!ignore).map_err(|e| e.to_string())?;
     window
@@ -411,6 +468,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            create_live_session,
+            exchange_webrtc_sdp,
             set_click_through,
             show_overlay,
             hide_overlay,
