@@ -109,12 +109,32 @@ export function OverlayApp() {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [exprOverride, setExprOverride] = useState<ExprOverride | null>(null);
 
-  const [brainUrl] = useState(
+  const [brainUrl, setBrainUrl] = useState(
     () => localStorage.getItem('piniance_api_base') || 'http://localhost:8090',
   );
-  const [apiSecret] = useState(
+  const [apiSecret, setApiSecret] = useState(
     () => localStorage.getItem('piniance_api_secret') || 'dev-local-secret',
   );
+  const [secretInput, setSecretInput] = useState(
+    () => localStorage.getItem('piniance_api_secret') || 'dev-local-secret',
+  );
+  const [configReady, setConfigReady] = useState(() => !isTauri());
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke<{ brain_url?: string | null; api_secret?: string | null }>('get_runtime_config')
+      .then((cfg) => {
+        if (cfg.brain_url) {
+          setBrainUrl(cfg.brain_url);
+        }
+        if (cfg.api_secret) {
+          setApiSecret(cfg.api_secret);
+          setSecretInput(cfg.api_secret);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => setConfigReady(true));
+  }, []);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -474,6 +494,7 @@ export function OverlayApp() {
 
   // Persistent WebSocket to PiNiance Brain: executes commands spoken from Phone PWA directly on this laptop!
   useEffect(() => {
+    if (!configReady) return;
     const wsBase = brainUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
     const url = `${wsBase}/ws?role=agent&secret=${encodeURIComponent(apiSecret)}`;
     let ws: WebSocket | null = null;
@@ -544,7 +565,7 @@ export function OverlayApp() {
       window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [apiSecret, brainUrl, scheduleAutoHide, wakeOverlay]);
+  }, [apiSecret, brainUrl, configReady, scheduleAutoHide, wakeOverlay]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -758,25 +779,48 @@ export function OverlayApp() {
         )}
 
         {interactive && !pendingConfirm && (
-          <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-[11px]">
-            <button
-              type="button"
-              onClick={() => {
-                const next = micMode === 'hold' ? 'handsfree' : 'hold';
-                setMicMode(next);
-                void ensureLiveSession(next === 'handsfree');
-              }}
-              className="px-3 py-1 rounded-full bg-white/10 hover:bg-white/15 cursor-pointer"
-            >
-              {micMode === 'hold' ? 'Switch Hands-Free' : 'Switch Hold'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void hideFully()}
-              className="px-3 py-1 rounded-full text-white/60 hover:text-white cursor-pointer"
-            >
-              Sembunyikan
-            </button>
+          <div className="mt-3 pt-2.5 border-t border-white/10 space-y-2 text-[11px]">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="password"
+                value={secretInput}
+                onChange={(e) => setSecretInput(e.target.value)}
+                placeholder="API Secret (fallback manual)"
+                className="flex-1 min-w-0 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] text-white placeholder:text-white/40 outline-none focus:border-[#3eb4d4]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const clean = secretInput.trim() || 'dev-local-secret';
+                  localStorage.setItem('piniance_api_secret', clean);
+                  setApiSecret(clean);
+                  setCaption('API Secret disimpan, menyambungkan ulang...');
+                }}
+                className="px-2.5 py-1 rounded-full bg-[#3eb4d4]/25 hover:bg-[#3eb4d4]/40 text-[#3eb4d4] font-medium cursor-pointer shrink-0"
+              >
+                Simpan
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = micMode === 'hold' ? 'handsfree' : 'hold';
+                  setMicMode(next);
+                  void ensureLiveSession(next === 'handsfree');
+                }}
+                className="px-3 py-1 rounded-full bg-white/10 hover:bg-white/15 cursor-pointer"
+              >
+                {micMode === 'hold' ? 'Switch Hands-Free' : 'Switch Hold'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void hideFully()}
+                className="px-3 py-1 rounded-full text-white/60 hover:text-white cursor-pointer"
+              >
+                Sembunyikan
+              </button>
+            </div>
           </div>
         )}
       </div>

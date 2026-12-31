@@ -121,7 +121,13 @@ if ($Tunnel) {
 
 Start-Process -FilePath $BrainExe -WorkingDirectory $BackendDir -WindowStyle Minimized
 Start-Sleep -Milliseconds 900
+
+# Inject only the client-facing URL and API secret into the desktop overlay process (keeps backend/.env isolated).
+$env:PINIANCE_BRAIN_URL = $LocalBase
+$env:PINIANCE_API_SECRET = $ApiSecret
 Start-Process -FilePath $OverlayExe -WorkingDirectory (Split-Path -Parent $OverlayExe)
+Remove-Item Env:PINIANCE_BRAIN_URL -ErrorAction SilentlyContinue
+Remove-Item Env:PINIANCE_API_SECRET -ErrorAction SilentlyContinue
 
 if ($TunnelUrl) {
     for ($j = 0; $j -lt 15; $j++) {

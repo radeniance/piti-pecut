@@ -16,6 +16,28 @@ pub struct DispatchResponse {
     pub conversation_id: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RuntimeConfig {
+    pub brain_url: Option<String>,
+    pub api_secret: Option<String>,
+}
+
+#[tauri::command]
+fn get_runtime_config() -> RuntimeConfig {
+    let brain_url = env::var("PINIANCE_BRAIN_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let api_secret = env::var("PINIANCE_API_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    RuntimeConfig {
+        brain_url,
+        api_secret,
+    }
+}
+
 /// PRD Section 3.5 security boundary check: blocks destructive, power, external-send, or arbitrary shell tasks
 /// until Bos explicitly confirms.
 pub fn is_confirmation_gated(task: &str) -> bool {
@@ -648,6 +670,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_runtime_config,
             create_live_session,
             exchange_webrtc_sdp,
             call_brain_tool,
