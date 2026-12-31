@@ -2,12 +2,22 @@ use serde::Serialize;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+}
 
 #[derive(Debug, Serialize)]
 pub struct DispatchResponse {
@@ -80,6 +90,49 @@ pub fn resolve_whitelisted_app(name: &str) -> Option<&'static str> {
         "calculator" | "kalkulator" => Some("calc"),
         _ => None,
     }
+}
+
+/// Strict allowlist mapping voice app names to (Windows process image name, allow_force_kill).
+/// Editors (vscode, notepad) stay graceful-only so unsaved work is never lost.
+pub fn resolve_closable_process(name: &str) -> Option<(&'static str, bool)> {
+    match name.trim().to_lowercase().as_str() {
+        "chrome" | "google chrome" => Some(("chrome.exe", false)),
+        "discord" => Some(("Discord.exe", true)),
+        "spotify" => Some(("Spotify.exe", true)),
+        "whatsapp" | "wa" => Some(("WhatsApp.exe", true)),
+        "vscode" | "vs code" | "code" => Some(("Code.exe", false)),
+        "notepad" => Some(("notepad.exe", false)),
+        "terminal" | "windows terminal" => Some(("WindowsTerminal.exe", false)),
+        "calculator" | "kalkulator" => Some(("CalculatorApp.exe", true)),
+        _ => None,
+    }
+}
+
+/// Resolves the PiNiance repository workspace root for `agy --add-dir` and `scripts/browser-pilot.mjs`.
+pub fn resolve_workspace_dir() -> PathBuf {
+    if let Ok(explicit) = env::var("PINIANCE_WORKSPACE_DIR") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        // Walk up from desktop/src-tauri/target/release/piniance-desktop.exe -> repo root
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                if dir.join("scripts").join("browser-pilot.mjs").is_file() {
+                    return dir.to_path_buf();
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    let fallback = PathBuf::from(r"d:\DATA CODING\piti-pecut");
+    if fallback.is_dir() {
+        return fallback;
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Strict allowlist for auto-opening safe URLs from voice or OTW -> HOME arrival.
@@ -284,6 +337,148 @@ fn open_app(apps: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+fn close_app(apps: Vec<String>) -> Result<Vec<String>, String> {
+    let mut closed = Vec::new();
+    for raw in apps {
+        if let Some((image_name, allow_force)) = resolve_closable_process(&raw) {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = Command::new("taskkill");
+                if allow_force {
+                    cmd.args(["/IM", image_name, "/T", "/F"]);
+                } else {
+                    cmd.args(["/IM", image_name]);
+                }
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                let _ = cmd.output();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (image_name, allow_force);
+            }
+            closed.push(raw);
+        }
+    }
+    if closed.is_empty() {
+        return Err("No closable whitelisted applications matched request".into());
+    }
+    Ok(closed)
+}
+
+#[tauri::command]
+fn get_active_window() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd == 0 {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "title": "(Desktop / tidak ada jendela aktif)",
+                    "pid": 0
+                }));
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                "(Jendela tanpa judul)".to_string()
+            };
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "title": title,
+                "pid": pid
+            }));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(serde_json::json!({
+            "ok": true,
+            "title": "Unsupported OS",
+            "pid": 0
+        }))
+    }
+}
+
+#[tauri::command]
+async fn browser_pilot(
+    action: String,
+    query: Option<String>,
+    url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let clean_action = action.trim().to_lowercase();
+    let allowed = [
+        "yt_music_play",
+        "yt_music_queue",
+        "youtube_play",
+        "open_and_highlight",
+    ];
+    if !allowed.contains(&clean_action.as_str()) {
+        return Err(format!("unsupported browser_pilot action: {clean_action}"));
+    }
+
+    let arg = if clean_action == "open_and_highlight" {
+        let target_url = url.unwrap_or_default().trim().to_string();
+        if !is_safe_url(&target_url) {
+            return Err("URL rejected: domain is not in PiNiance's safe allowlist".into());
+        }
+        target_url
+    } else {
+        let q = query.unwrap_or_default().trim().to_string();
+        if q.is_empty() {
+            return Err("query is required for browser_pilot".into());
+        }
+        q
+    };
+
+    let workspace = resolve_workspace_dir();
+    let script_path = workspace.join("scripts").join("browser-pilot.mjs");
+    if !script_path.is_file() {
+        return Err(format!(
+            "browser-pilot.mjs tidak ditemukan di {}",
+            script_path.display()
+        ));
+    }
+
+    let exec_res = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("node");
+        cmd.arg(&script_path).arg(&clean_action).arg(&arg);
+        cmd.current_dir(&workspace);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
+    })
+    .await
+    .map_err(|e| format!("browser_pilot task join error: {e}"))?
+    .map_err(|e| format!("failed to launch node browser-pilot.mjs: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&exec_res.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&exec_res.stderr).trim().to_string();
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    if !exec_res.status.success() {
+        return Err(if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("browser_pilot exited with {:?}", exec_res.status.code())
+        });
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "message": if !stdout.is_empty() { stdout } else { "Browser Pilot selesai dijalankan, Bos!".to_string() }
+    }))
+}
+
+#[tauri::command]
 fn open_meeting_url(url: String) -> Result<(), String> {
     open_url(url)
 }
@@ -446,16 +641,23 @@ async fn dispatch_antigravity(
         tauri::async_runtime::spawn(async move {
             let task_for_cmd = task_owned.clone();
             let bin_for_cmd = agy_bin.clone();
+            let workspace_dir = resolve_workspace_dir();
             let exec_res = tauri::async_runtime::spawn_blocking(move || {
                 let mut cmd = Command::new(&bin_for_cmd);
                 cmd.args([
                     "--print",
                     &task_for_cmd,
+                    "--mode",
+                    "auto",
                     "--output-format",
                     "text",
                     "--print-timeout",
                     "5m",
                 ]);
+                if workspace_dir.is_dir() {
+                    cmd.arg("--add-dir").arg(&workspace_dir);
+                    cmd.current_dir(&workspace_dir);
+                }
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
@@ -470,12 +672,13 @@ async fn dispatch_antigravity(
                     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     if output.status.success() {
-                        let text = if !stdout.is_empty() {
-                            stdout
+                        if stdout.is_empty() && !stderr.is_empty() {
+                            (false, summarize_output(&stderr, 600))
+                        } else if stdout.is_empty() {
+                            (false, "Antigravity CLI selesai tanpa output apa pun.".to_string())
                         } else {
-                            "Tugas selesai dieksekusi oleh Antigravity CLI.".to_string()
-                        };
-                        (true, summarize_output(&text, 600))
+                            (true, summarize_output(&stdout, 600))
+                        }
                     } else {
                         let err_txt = if !stderr.is_empty() {
                             stderr
@@ -609,6 +812,36 @@ pub fn run() {
             let ptt_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
             let _ = app.global_shortcut().register(ptt_shortcut);
 
+            // Primary Hold-to-Talk: Right Alt (VK_RMENU = 0xA5) lightweight background monitor on Windows.
+            #[cfg(target_os = "windows")]
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    const VK_RMENU: i32 = 0xA5;
+                    let mut was_down = false;
+                    loop {
+                        let is_down = unsafe { (GetAsyncKeyState(VK_RMENU) as u16 & 0x8000) != 0 };
+                        if is_down && !was_down {
+                            was_down = true;
+                            if let Some(win) = handle.get_webview_window("overlay") {
+                                show_overlay_window(&win, true);
+                            }
+                            let _ = handle.emit(
+                                "piniance-hotkey",
+                                serde_json::json!({ "state": "pressed", "key": "right_alt" }),
+                            );
+                        } else if !is_down && was_down {
+                            was_down = false;
+                            let _ = handle.emit(
+                                "piniance-hotkey",
+                                serde_json::json!({ "state": "released", "key": "right_alt" }),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+            }
+
             let preview_overlay = MenuItem::with_id(app, "preview_overlay", "Show Overlay (Click-Through)", true, None::<&str>)?;
             let toggle_interactive = MenuItem::with_id(app, "toggle_interactive", "Show Overlay (Interactive)", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide_overlay", "Hide Overlay", true, None::<&str>)?;
@@ -678,6 +911,9 @@ pub fn run() {
             show_overlay,
             hide_overlay,
             open_app,
+            close_app,
+            get_active_window,
+            browser_pilot,
             open_url,
             open_meeting_url,
             media_control,
@@ -708,6 +944,9 @@ mod tests {
         assert_eq!(resolve_whitelisted_app("vscode"), Some("code"));
         assert_eq!(resolve_whitelisted_app("powershell"), None);
         assert_eq!(resolve_whitelisted_app("cmd.exe"), None);
+        assert_eq!(resolve_closable_process("discord"), Some(("Discord.exe", true)));
+        assert_eq!(resolve_closable_process("vscode"), Some(("Code.exe", false)));
+        assert_eq!(resolve_closable_process("explorer"), None);
     }
 
     #[test]

@@ -105,7 +105,7 @@ export function OverlayApp() {
   const [sessionState, setSessionState] = useState<'OFF' | 'CONNECTING' | 'LIVE'>('OFF');
   const [speaking, setSpeaking] = useState(false);
   const [phase, setPhase] = useState<OverlayPhase>('IDLE');
-  const [caption, setCaption] = useState('Tahan Ctrl+Shift+Space untuk ngobrol dengan PiNiance, Bos.');
+  const [caption, setCaption] = useState('Tahan Alt Kanan (atau Ctrl+Shift+Space) untuk ngobrol, Bos.');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [exprOverride, setExprOverride] = useState<ExprOverride | null>(null);
 
@@ -145,12 +145,16 @@ export function OverlayApp() {
 
   const phaseRef = useRef<OverlayPhase>(phase);
   const speakingRef = useRef<boolean>(speaking);
+  const holdingRef = useRef<boolean>(isHolding);
+  const pendingConfirmRef = useRef<PendingConfirm | null>(pendingConfirm);
   const exprRef = useRef<ExprOverride | null>(exprOverride);
   const desiredMicRef = useRef<boolean>(false);
   const sessionStateRef = useRef<'OFF' | 'CONNECTING' | 'LIVE'>(sessionState);
   const transcriptsRef = useRef<Map<string, { source: string; text: string }>>(new Map());
   phaseRef.current = phase;
   speakingRef.current = speaking;
+  holdingRef.current = isHolding;
+  pendingConfirmRef.current = pendingConfirm;
   exprRef.current = exprOverride;
   sessionStateRef.current = sessionState;
 
@@ -158,19 +162,27 @@ export function OverlayApp() {
     setVisible(false);
     setInteractive(false);
     setExprOverride(null);
+    setPhase('IDLE');
     if (isTauri()) {
       await invoke('hide_overlay').catch(() => undefined);
     }
   }, []);
 
-  const scheduleAutoHide = useCallback(() => {
-    window.clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = window.setTimeout(() => {
-      if (phaseRef.current === 'IDLE' && !speakingRef.current) {
-        void hideFully();
-      }
-    }, 5000);
-  }, [hideFully]);
+  const scheduleAutoHide = useCallback(
+    (delayMs = 5000, forceIdle = false) => {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = window.setTimeout(() => {
+        if (holdingRef.current || speakingRef.current) return;
+        if (forceIdle && phaseRef.current !== 'CONFIRM_GATE') {
+          setPhase('IDLE');
+          void hideFully();
+        } else if (phaseRef.current === 'IDLE') {
+          void hideFully();
+        }
+      }, delayMs);
+    },
+    [hideFully],
+  );
 
   const wakeOverlay = useCallback(
     (nextPhase: OverlayPhase, nextCaption: string, keepInteractive = false) => {
@@ -340,6 +352,67 @@ export function OverlayApp() {
                     return [];
                   });
                   if (launched.length) toolResult = { ok: true, launched };
+                }
+              } else if (name === 'close_app') {
+                const apps = Array.isArray(args.apps) ? args.apps.map(String) : [];
+                wakeOverlay('SPEAKING', `Menutup ${apps.join(', ')}, Bos!`);
+                if (isTauri()) {
+                  const closedApps = await invoke<string[]>('close_app', { apps }).catch((e) => {
+                    toolResult = { ok: false, error: String(e) };
+                    return [];
+                  });
+                  if (closedApps.length) toolResult = { ok: true, closed: closedApps };
+                }
+              } else if (name === 'get_active_window') {
+                if (isTauri()) {
+                  toolResult = await invoke<Record<string, unknown>>('get_active_window').catch((e) => ({
+                    ok: false,
+                    error: String(e),
+                  }));
+                }
+              } else if (name === 'browser_pilot') {
+                const action = String(args.action || '');
+                const query = typeof args.query === 'string' ? args.query : undefined;
+                const url = typeof args.url === 'string' ? args.url : undefined;
+                setExprOverride({ expression: 'wink', pose: 'present', fx: 'sparkle' });
+                wakeOverlay('THINKING', `Browser Pilot: ${query || url || action}...`);
+                if (isTauri()) {
+                  toolResult = await invoke<Record<string, unknown>>('browser_pilot', {
+                    action,
+                    query,
+                    url,
+                  }).catch((e) => ({ ok: false, message: String(e) }));
+                  if (typeof toolResult.message === 'string') {
+                    setCaption(toolResult.message);
+                  }
+                }
+              } else if (name === 'confirm_pending_action') {
+                const approve = Boolean(args.approve);
+                const req = pendingConfirmRef.current;
+                if (!req) {
+                  toolResult = { ok: false, message: 'Tidak ada aksi sensitif yang sedang menunggu konfirmasi.' };
+                } else {
+                  setPendingConfirm(null);
+                  if (approve && isTauri()) {
+                    if (req.kind === 'power') {
+                      toolResult = await invoke<Record<string, unknown>>('power_action', {
+                        action: req.payload,
+                        confirmed: true,
+                      }).catch((e) => ({ ok: false, error: String(e) }));
+                    } else {
+                      toolResult = await invoke<Record<string, unknown>>('dispatch_antigravity', {
+                        task: req.payload,
+                        confirmed: true,
+                        brainUrl,
+                        apiSecret,
+                      }).catch((e) => ({ ok: false, error: String(e) }));
+                    }
+                    wakeOverlay('THINKING', `Dikonfirmasi via suara: ${req.payload}`);
+                  } else {
+                    toolResult = { ok: true, status: 'cancelled', message: 'Aksi dibatalkan oleh Bos.' };
+                    wakeOverlay('IDLE', 'Aksi sensitif dibatalkan, Bos.');
+                  }
+                  scheduleAutoHide(4500, true);
                 }
               } else if (name === 'open_url') {
                 const url = String(args.url || '').trim();
@@ -512,23 +585,43 @@ export function OverlayApp() {
             playChime([523.25, 659.25], 0.14);
             wakeOverlay('SPEAKING', 'Welcome back Bos! Membuka link Meet...');
             if (isTauri()) await invoke('open_url', { url: String(p.meeting_url) }).catch(() => undefined);
-            scheduleAutoHide();
+            scheduleAutoHide(4500, true);
           } else if (msg.type === 'laptop_open_app' && Array.isArray(p.apps)) {
             const apps = p.apps.map(String);
             playChime([523.25, 659.25], 0.12);
             setExprOverride({ expression: 'wink', pose: 'okSign', fx: 'ok' });
             wakeOverlay('SPEAKING', `Membuka ${apps.join(', ')} di laptop, Bos!`);
             if (isTauri()) await invoke('open_app', { apps }).catch(() => undefined);
-            scheduleAutoHide();
+            scheduleAutoHide(4500, true);
+          } else if (msg.type === 'laptop_close_app' && Array.isArray(p.apps)) {
+            const apps = p.apps.map(String);
+            playChime([440, 349.23], 0.12);
+            setExprOverride({ expression: 'wink', pose: 'okSign', fx: 'ok' });
+            wakeOverlay('SPEAKING', `Menutup ${apps.join(', ')} di laptop, Bos!`);
+            if (isTauri()) await invoke('close_app', { apps }).catch(() => undefined);
+            scheduleAutoHide(4500, true);
           } else if (msg.type === 'laptop_open_url' && p.url) {
             playChime([523.25, 659.25], 0.12);
             wakeOverlay('SPEAKING', `Membuka link di browser laptop...`);
             if (isTauri()) await invoke('open_url', { url: String(p.url) }).catch(() => undefined);
-            scheduleAutoHide();
+            scheduleAutoHide(4500, true);
+          } else if (msg.type === 'laptop_browser_pilot' && p.action) {
+            playChime([523.25, 659.25], 0.12);
+            setExprOverride({ expression: 'wink', pose: 'present', fx: 'sparkle' });
+            wakeOverlay('THINKING', `Browser Pilot: ${String(p.query || p.url || p.action)}...`);
+            if (isTauri()) {
+              const pilotRes = await invoke<{ ok?: boolean; message?: string }>('browser_pilot', {
+                action: String(p.action),
+                query: typeof p.query === 'string' ? p.query : undefined,
+                url: typeof p.url === 'string' ? p.url : undefined,
+              }).catch((e) => ({ ok: false, message: String(e) }));
+              if (pilotRes?.message) setCaption(pilotRes.message);
+            }
+            scheduleAutoHide(5000, true);
           } else if (msg.type === 'laptop_media_control' && p.action) {
             wakeOverlay('SPEAKING', `Media: ${String(p.action)}`);
             if (isTauri()) await invoke('media_control', { action: String(p.action) }).catch(() => undefined);
-            scheduleAutoHide();
+            scheduleAutoHide(3500, true);
           } else if (msg.type === 'laptop_power_action' && p.action && p.confirmed) {
             wakeOverlay('SPEAKING', `Menjalankan ${String(p.action)} laptop, Bos...`);
             if (isTauri()) await invoke('power_action', { action: String(p.action), confirmed: true }).catch(() => undefined);
@@ -543,12 +636,12 @@ export function OverlayApp() {
                 apiSecret,
               }).catch(() => undefined);
             }
-            scheduleAutoHide();
+            scheduleAutoHide(4500, true);
           } else if (msg.type === 'item_updated' && (p.status === 'NOTIFYING' || p.status === 'ESCALATED_CALL')) {
             playChime([587.33, 880, 1174.66], 0.16);
             setExprOverride({ expression: 'annoyed', pose: 'holdPhone', fx: 'exclaim' });
             wakeOverlay('SPEAKING', `Bos, pengingat: ${String(p.title || 'Agenda Penting')}`);
-            scheduleAutoHide();
+            scheduleAutoHide(6500, true);
           }
         };
         ws.onclose = () => {
@@ -575,6 +668,7 @@ export function OverlayApp() {
 
     void listen<{ ok: boolean; task: string; summary: string }>('piniance-agy-result', (ev) => {
       const ok = Boolean(ev.payload.ok);
+      const summary = ev.payload.summary || ev.payload.task;
       playChime(ok ? [523.25, 659.25, 783.99] : [330, 261.63], 0.14);
       setExprOverride(
         ok
@@ -583,17 +677,30 @@ export function OverlayApp() {
       );
       wakeOverlay(
         'IDLE',
-        ok
-          ? `Antigravity selesai: ${ev.payload.summary || ev.payload.task}`
-          : `Antigravity gagal: ${ev.payload.summary || ev.payload.task}`,
+        ok ? `Antigravity selesai: ${summary}` : `Antigravity gagal: ${summary}`,
         false,
       );
-      window.clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = window.setTimeout(() => {
-        if (phaseRef.current === 'IDLE' && !speakingRef.current) {
-          void hideFully();
+
+      // Voice-in-the-loop: inject Antigravity report into active Gemini Live DataChannel so PiNiance speaks it out loud!
+      if (dcRef.current && dcRef.current.readyState === 'open') {
+        try {
+          dcRef.current.send(
+            JSON.stringify({
+              event_type: 'input',
+              content: [
+                {
+                  type: 'text',
+                  text: `[LAPORAN ANTIGRAVITY (${ok ? 'SELESAI' : 'GAGAL'}) untuk tugas "${ev.payload.task}"]: ${summary}. Sampaikan ringkasannya ke Bos sekarang dalam 1-2 kalimat santai.`,
+                },
+              ],
+              mode: 'queue',
+            }),
+          );
+        } catch {
+          // Ignore DataChannel injection errors
         }
-      }, 8500);
+      }
+      scheduleAutoHide(8500, true);
     }).then((fn) => {
       unlistenAgy = fn;
     });
@@ -603,7 +710,7 @@ export function OverlayApp() {
         playChime([440], 0.08);
         setIsHolding(true);
         setExprOverride(null);
-        wakeOverlay('LISTENING', 'Mendengarkan, Bos... (lepas Ctrl+Shift+Space untuk kirim)');
+        wakeOverlay('LISTENING', 'Mendengarkan, Bos... (lepas Alt Kanan untuk kirim)');
         void ensureLiveSession(true);
       } else if (ev.payload.state === 'released') {
         setIsHolding(false);
@@ -620,8 +727,8 @@ export function OverlayApp() {
     void listen<{ action: string }>('piniance-tray', (ev) => {
       if (ev.payload.action === 'preview_overlay') {
         playChime([523.25, 659.25], 0.12);
-        wakeOverlay('LISTENING', 'Preview aktif (Click-Through). Tahan Ctrl+Shift+Space untuk ngobrol, Bos!', false);
-        scheduleAutoHide();
+        wakeOverlay('LISTENING', 'Preview aktif (Click-Through). Tahan Alt Kanan untuk ngobrol, Bos!', false);
+        scheduleAutoHide(5000, true);
       } else if (ev.payload.action === 'toggle_interactive') {
         wakeOverlay('IDLE', 'Mode Interaktif: Alt+Click untuk pindah pojok, atau klik Sembunyikan.', true);
       } else if (ev.payload.action === 'hide_overlay') {
@@ -633,7 +740,7 @@ export function OverlayApp() {
             setMicEnabled(next === 'handsfree');
           }
           wakeOverlay(next === 'handsfree' ? 'LISTENING' : 'IDLE', `Mode diubah ke ${next === 'handsfree' ? 'Hands-Free Live' : 'Hold-to-Talk'}`);
-          scheduleAutoHide();
+          scheduleAutoHide(4500, true);
           return next;
         });
       }

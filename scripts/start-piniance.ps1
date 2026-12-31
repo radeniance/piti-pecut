@@ -80,6 +80,8 @@ Start-Sleep -Milliseconds 400
 $EnvFile = Join-Path $BackendDir ".env"
 $Port = Get-DotEnvValue $EnvFile "PORT" "8090"
 $ApiSecret = Get-DotEnvValue $EnvFile "API_SECRET" "dev-local-secret"
+$NamedTunnelName = Get-DotEnvValue $EnvFile "CLOUDFLARE_TUNNEL_NAME" ""
+$NamedTunnelUrl = Get-DotEnvValue $EnvFile "CLOUDFLARE_TUNNEL_URL" ""
 $LocalBase = "http://localhost:$Port"
 $TunnelUrl = $null
 
@@ -89,19 +91,30 @@ if ($Tunnel) {
         Write-Error "cloudflared not found! Install it first: winget install --id Cloudflare.cloudflared -e"
     }
     if (Test-Path $TunnelLog) { Remove-Item $TunnelLog -Force -ErrorAction SilentlyContinue }
-    Write-Host "[PiNiance] Starting Rp0 Cloudflare HTTPS Tunnel -> $LocalBase ..." -ForegroundColor Cyan
-    Start-Process -FilePath $cfBin `
-        -ArgumentList @("tunnel", "--url", $LocalBase, "--no-autoupdate") `
-        -RedirectStandardError $TunnelLog `
-        -WindowStyle Hidden
 
-    for ($i = 0; $i -lt 40; $i++) {
-        Start-Sleep -Milliseconds 500
-        if (Test-Path $TunnelLog) {
-            $raw = Get-Content $TunnelLog -Raw -ErrorAction SilentlyContinue
-            if ($raw -match "https://[a-z0-9-]+\.trycloudflare\.com") {
-                $TunnelUrl = $Matches[0]
-                break
+    if ($NamedTunnelName -ne "" -and $NamedTunnelUrl -ne "") {
+        Write-Host "[PiNiance] Starting Permanent Cloudflare Named Tunnel '$NamedTunnelName' -> $NamedTunnelUrl ..." -ForegroundColor Cyan
+        Start-Process -FilePath $cfBin `
+            -ArgumentList @("tunnel", "run", $NamedTunnelName) `
+            -RedirectStandardError $TunnelLog `
+            -WindowStyle Hidden
+        $TunnelUrl = $NamedTunnelUrl.TrimEnd("/")
+        Start-Sleep -Milliseconds 1500
+    } else {
+        Write-Host "[PiNiance] Starting Rp0 Cloudflare Quick Tunnel -> $LocalBase ..." -ForegroundColor Cyan
+        Start-Process -FilePath $cfBin `
+            -ArgumentList @("tunnel", "--url", $LocalBase, "--no-autoupdate") `
+            -RedirectStandardError $TunnelLog `
+            -WindowStyle Hidden
+
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path $TunnelLog) {
+                $raw = Get-Content $TunnelLog -Raw -ErrorAction SilentlyContinue
+                if ($raw -match "https://[a-z0-9-]+\.trycloudflare\.com") {
+                    $TunnelUrl = $Matches[0]
+                    break
+                }
             }
         }
     }
@@ -122,12 +135,14 @@ if ($Tunnel) {
 Start-Process -FilePath $BrainExe -WorkingDirectory $BackendDir -WindowStyle Minimized
 Start-Sleep -Milliseconds 900
 
-# Inject only the client-facing URL and API secret into the desktop overlay process (keeps backend/.env isolated).
+# Inject only client-facing URL, API secret, and workspace root into the desktop overlay process.
 $env:PINIANCE_BRAIN_URL = $LocalBase
 $env:PINIANCE_API_SECRET = $ApiSecret
+$env:PINIANCE_WORKSPACE_DIR = $RepoRoot
 Start-Process -FilePath $OverlayExe -WorkingDirectory (Split-Path -Parent $OverlayExe)
 Remove-Item Env:PINIANCE_BRAIN_URL -ErrorAction SilentlyContinue
 Remove-Item Env:PINIANCE_API_SECRET -ErrorAction SilentlyContinue
+Remove-Item Env:PINIANCE_WORKSPACE_DIR -ErrorAction SilentlyContinue
 
 if ($TunnelUrl) {
     for ($j = 0; $j -lt 15; $j++) {
@@ -159,6 +174,6 @@ if ($TunnelUrl) {
 } else {
     Write-Host "  Mobile Tunnel : Run '.\scripts\start-piniance.ps1 -Tunnel' when heading out!" -ForegroundColor DarkGray
 }
-Write-Host "  Voice Hotkey  : Hold Ctrl+Shift+Space anywhere on Windows" -ForegroundColor White
+Write-Host "  Voice Hotkey  : Hold Right Alt (or Ctrl+Shift+Space) anywhere on Windows" -ForegroundColor White
 Write-Host "  Stop All      : .\scripts\start-piniance.ps1 -Stop" -ForegroundColor DarkGray
 Write-Host ""

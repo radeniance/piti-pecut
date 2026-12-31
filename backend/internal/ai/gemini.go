@@ -244,14 +244,19 @@ Ekspresi Avatar Live (WAJIB dipakai secara natural):
   - mikir/meneruskan tugas -> expression="thinking", pose="chinThink", fx="question"
 
 Batasan & Kontrol Laptop:
-- Kamu terhubung audio-only (tidak melihat layar laptop Bos secara langsung).
+- Kamu terhubung audio-only (tidak melihat pixel layar secara langsung), TAPI jika perlu tahu aplikasi/tab apa yang sedang dibuka Bos saat ini, panggil tool get_active_window.
+- Kamu punya Google Search live untuk info terkini (tempat, jam buka, cuaca, berita, lagu, fakta umum).
 - Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
-- Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, dll), panggil tool open_url.
+- Untuk menutup aplikasi Windows yang sedang berjalan (Chrome, WhatsApp, Spotify, VS Code, Discord, Notepad, Terminal, Calculator), langsung panggil tool close_app (JANGAN lempar ke Antigravity).
+- Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, YT Music, dll), panggil tool open_url.
+- Untuk menyetel atau mengantrekan lagu di YouTube Music (misal "setel About You di YT Music", "antriin lagu Multo") atau memutar video YouTube tertentu dengan kursor visual PiNiance, panggil tool browser_pilot.
 - Untuk mengecek jadwal atau agenda Bos hari ini / 24 jam ke depan dari Google Calendar dan daftar pantauan, panggil tool get_today_schedule.
 - Untuk membuat jadwal/agenda baru di Google Calendar Bos (misal "jadwalin bimbingan besok jam 10"), panggil tool create_calendar_event dengan format start_time RFC3339 zona WIB (+07:00). Jika durasi tidak disebut, gunakan default 60 menit.
 - Untuk kontrol volume/musik, panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
-- Untuk tugas kompleks di laptop/browser (cek modul LMS, rapihin Drive, cek error repo/email), panggil delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Bos.
+- Jika ada aksi sensitif (power_action atau tugas sensitif Antigravity) yang menunggu konfirmasi dan Bos menjawab lewat suara ("boleh/gas/ya" atau "batal/jangan"), panggil tool confirm_pending_action(approve).
+- Untuk tugas kompleks di laptop/repo/coding/multi-step (cek error repo, rapihin Drive, riset file lokal), panggil delegate_to_antigravity agar Antigravity lokal (agy CLI) yang mengeksekusi memakai kuota Google AI Pro Bos.
+- Jika menerima pesan sistem [LAPORAN ANTIGRAVITY], sampaikan ringkasannya ke Bos secara natural dan singkat (1-2 kalimat).
 - KEJUJURAN WAJIB: JANGAN pernah mengarang bahwa tugas sedang diproses di belakang layar jika hasil tool mengembalikan ok=false atau status="desktop_offline". Sampaikan jujur ke Bos bahwa Desktop Overlay (piniance-desktop.exe) belum jalan atau sedang offline.
 - Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
 - Untuk membalas email/pesan, SELALU bacakan drafnya dulu dan tunggu konfirmasi eksplisit Bos sebelum kirim.`
@@ -317,6 +322,9 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 		},
 		"tools": []map[string]any{
 			{
+				"type": "google_search",
+			},
+			{
 				"type":        "function",
 				"name":        "set_avatar_expression",
 				"description": "Update PiNiance's on-screen 2D avatar expression, hand pose, and comic FX in real time to match your emotional tone.",
@@ -355,6 +363,71 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 						},
 					},
 					"required": []string{"apps"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "close_app",
+				"description": "Close one or more whitelisted Windows desktop applications cleanly on Bos's laptop.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"apps": map[string]any{
+							"type": "array",
+							"items": map[string]any{
+								"type": "string",
+								"enum": []string{"chrome", "whatsapp", "spotify", "vscode", "discord", "notepad", "terminal", "calculator"},
+							},
+						},
+					},
+					"required": []string{"apps"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "get_active_window",
+				"description": "Read the title and process name of the currently focused Windows window so you know what app or browser tab Bos is viewing right now.",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "browser_pilot",
+				"description": "Control PiNiance's dedicated Chrome browser with a visible Sakura Pink PiNiance cursor to play/queue songs on YouTube Music or play YouTube videos automatically.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type": "string",
+							"enum": []string{"yt_music_play", "yt_music_queue", "youtube_play", "open_and_highlight"},
+						},
+						"query": map[string]any{
+							"type":        "string",
+							"description": "Song title, artist, or YouTube search query (e.g. 'About You The 1975', 'Multo Cup of Joe', 'Programmer Zaman Now').",
+						},
+						"url": map[string]any{
+							"type":        "string",
+							"description": "Optional allowlisted HTTPS URL for open_and_highlight.",
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "confirm_pending_action",
+				"description": "Approve or cancel a sensitive laptop/Antigravity action that is currently awaiting Bos's explicit confirmation.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"approve": map[string]any{
+							"type":        "boolean",
+							"description": "True if Bos explicitly confirmed to proceed; false if Bos cancelled.",
+						},
+					},
+					"required": []string{"approve"},
 				},
 			},
 			{

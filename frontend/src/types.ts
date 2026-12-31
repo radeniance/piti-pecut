@@ -69,12 +69,19 @@ export interface EscalationLog {
   created_at: string;
 }
 
+export interface LiveQuotaInfo {
+  sessions_today: number;
+  daily_limit: number;
+  context_limit: number;
+}
+
 export interface BrainStateResponse {
   settings: UserSettings;
   google_connected: boolean;
   telegram_enabled: boolean;
   twilio_enabled: boolean;
   gemini_enabled: boolean;
+  live_quota?: LiveQuotaInfo;
   items: TrackedItem[];
   drafts: DraftReply[];
   logs: EscalationLog[];

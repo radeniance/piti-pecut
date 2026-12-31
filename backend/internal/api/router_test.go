@@ -223,7 +223,39 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 		t.Fatalf("expected create_calendar_event status=created, got %d %+v", calRes.StatusCode, calOut)
 	}
 
-	// 11. Antigravity completion report logs and pushes notification
+	// 11. close_app and browser_pilot return honest desktop_offline when overlay is disconnected
+	closeRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "close_app",
+		"args": map[string]any{"apps": []string{"discord"}},
+	})
+	defer closeRes.Body.Close()
+	var closeOut map[string]any
+	_ = json.NewDecoder(closeRes.Body).Decode(&closeOut)
+	if closeRes.StatusCode != http.StatusOK || closeOut["status"] != "desktop_offline" {
+		t.Fatalf("expected honest desktop_offline for close_app, got %d %+v", closeRes.StatusCode, closeOut)
+	}
+
+	pilotRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "browser_pilot",
+		"args": map[string]any{"action": "yt_music_play", "query": "About You The 1975"},
+	})
+	defer pilotRes.Body.Close()
+	var pilotOut map[string]any
+	_ = json.NewDecoder(pilotRes.Body).Decode(&pilotOut)
+	if pilotRes.StatusCode != http.StatusOK || pilotOut["status"] != "desktop_offline" {
+		t.Fatalf("expected honest desktop_offline for browser_pilot, got %d %+v", pilotRes.StatusCode, pilotOut)
+	}
+
+	// 12. GET /api/state exposes real live_quota daily counter
+	stRes := doReq(http.MethodGet, "/api/state", nil)
+	defer stRes.Body.Close()
+	var stOut map[string]any
+	_ = json.NewDecoder(stRes.Body).Decode(&stOut)
+	if stOut["live_quota"] == nil {
+		t.Fatalf("expected live_quota in /api/state response, got %+v", stOut)
+	}
+
+	// 13. Antigravity completion report logs and pushes notification
 	fakeTG := &stubNotifier{}
 	srv.AttachNotifier(fakeTG)
 	repRes := doReq(http.MethodPost, "/api/antigravity/report", map[string]any{

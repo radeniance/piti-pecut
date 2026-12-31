@@ -1,4 +1,4 @@
-# Product Requirement Document (PRD v4): PiNiance (Pecut Piti)
+# Product Requirement Document (PRD v5): PiNiance (Pecut Piti)
 
 ## 1. Product Overview
 **PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Mobile-First Vite + React PWA (`frontend/`), a native Tauri v2 Windows Desktop Overlay (`desktop/`), and local Google Antigravity (`agy` CLI) delegation. PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy tasks asynchronously via local `agy` CLI with completion reports to Overlay and Telegram.
@@ -32,21 +32,25 @@
 - **Default Voice:** **`Puck`** (male upbeat studio voice on `gemini-live-1`, `id-ID`), switchable at runtime via Settings (`Puck`, `Zubenelgenubi`, `Fenrir`, `Charon`, `Orus`).
 - **Default Persona Style:** Jarvis-inspired companion addressing the user as **"Bos"** using natural **"aku / kamu"** Indonesian mixed with crisp English tech terms, with occasional dry/satirical humor matched to context.
 - **Live Expression Sync (`set_avatar_expression`):** Real-time mapping to `RadenianceRig`'s 10 expressions, 14 poses, and 8 comic FX on both PWA and Desktop Overlay.
-- **Live Schedule Awareness & Creation (`get_today_schedule` & `create_calendar_event`):** PiNiance can read upcoming Google Calendar events (next 24h) + active tracked items AND create new timed Google Calendar events natively in `<1s` via `CalendarEventsScope` (with automatic local WIB timezone grounding and reminder tracking).
+- **Live Schedule Awareness, Creation & Web Grounding (`get_today_schedule`, `create_calendar_event`, `google_search`):** PiNiance reads upcoming Google Calendar events, creates new timed events natively in `<1s`, and uses native `google_search` grounding (Rp0) for real-time places, hours, weather, news, and music lookup.
+- **Live Token & Free-Tier Quota Telemetry:** Reads real cumulative `usage` (`total_input_tokens`, `total_output_tokens`, `total_thought_tokens`) from `gemini-live-1` `interaction.status_update` events + daily Free-Tier session count (`sessions_today / 20 RPD`), firing visual + audio low-quota alerts before hitting limits.
 
 ### 3.2 Persistent Audio-Only Live Voice & Zero Token Waste
 - **Audio-Only Privacy:** Never streams screen/camera frames to `gemini-live-1`.
 - **Single Persistent Session:** Uses `gemini-live-1` (`v1beta` Live Interactions WebRTC with binary DataChannel UTF-8 decoding & streaming `output.transcript.delta` captions) native **automatic idle suspend** (up to 24h connection lifetime, **zero fake silence heartbeats**).
-- **Hold-to-Talk (Default) + Hands-Free Toggle:** Holding PiNiance's body (PWA) or `Ctrl+Shift+Space` (Desktop) unmutes the mic cleanly; releasing mutes immediately.
+- **Hold-to-Talk (Default) + Hands-Free Toggle:** Holding PiNiance's body (PWA) or **Right Alt (`VK_RMENU`)** / backup `Ctrl+Shift+Space` (Desktop) unmutes the mic cleanly; releasing mutes immediately.
 
 ### 3.3 Instant Whitelisted Laptop Control & Async `agy` CLI Delegation
 - **Auto-Allowed (Instant `<1s` via Rust / WebSocket Broadcast):**
-  - `open_app(apps[])`: Launches whitelisted Windows apps (`chrome`, `whatsapp`, `spotify`, `vscode`, `discord`, `explorer`, `notepad`, `terminal`, `calculator`).
-  - `open_url(url)`: Opens allowlisted HTTPS URLs (Google Meet, Zoom, Teams, CeLOE LMS, GitHub, Google Drive/Docs/Calendar/Gmail, YouTube, Vercel, Supabase, Gemini, localhost).
+  - `open_app(apps[])` & `close_app(apps[])`: Launches or gracefully closes whitelisted Windows apps (`chrome`, `whatsapp`, `spotify`, `vscode`, `discord`, `explorer`, `notepad`, `terminal`, `calculator`).
+  - `get_active_window()`: Reads current Windows foreground window title and process name (`GetForegroundWindow`, 0 vision tokens) so PiNiance knows what Bos is viewing.
+  - `open_url(url)`: Opens allowlisted HTTPS URLs (Google Meet, Zoom, Teams, CeLOE LMS, GitHub, Google Drive/Docs/Calendar/Gmail, YouTube, YouTube Music, Vercel, Supabase, Gemini, localhost).
+  - `browser_pilot(action, query, url)`: Dedicated CDP Chrome Pilot (`scripts/browser-pilot.mjs`, persistent `%LOCALAPPDATA%\PiNiance\chrome-pilot` profile) injecting a real Sakura Pink (`#EE6B98`) visual cursor + mini PiNiance head + status pill for fast YouTube Music (`yt_music_play`, `yt_music_queue`) and YouTube (`youtube_play`) voice control.
   - `media_control(action)`: Controls Windows system volume & playback (`volume_up`, `volume_down`, `mute_toggle`, `play_pause`, `next_track`, `prev_track`).
-- **Async `agy` CLI Delegation (`delegate_to_antigravity`):**
-  - Auto-discovers `agy.exe` (`PATH` or `%LOCALAPPDATA%\agy\bin\agy.exe`), runs `agy.exe --print "<task>" --output-format text --print-timeout 5m` asynchronously in background (never blocks Gemini Live voice, never passes `--dangerously-skip-permissions`).
-  - On completion, wakes Desktop Overlay with a chime + concise summary AND reports to Backend (`POST /api/antigravity/report`) for Supabase Audit Logs + Telegram Bot push notification.
+- **Async `agy` CLI Delegation (`delegate_to_antigravity` + Voice-in-the-Loop `confirm_pending_action`):**
+  - Auto-discovers `agy.exe`, runs `agy.exe --print --mode auto --add-dir <workspace> "<task>" --output-format text --print-timeout 5m` asynchronously in background (never blocks Gemini Live voice, never passes `--dangerously-skip-permissions`).
+  - On completion, wakes Desktop Overlay with a chime + concise summary, injects `[LAPORAN ANTIGRAVITY]` into the live WebRTC DataChannel so PiNiance speaks the result out loud, AND reports to Backend (`POST /api/antigravity/report`) for Supabase Audit Logs + Telegram Bot push notification.
+  - Confirmation-gated actions support both visual buttons and voice approval via `confirm_pending_action(approve)`.
 - **Confirmation-Gated (Never Auto-Executed):**
   - `power_action("lock" | "sleep")`
   - Sending external emails (`gmail.messages.send`) or messages
@@ -68,6 +72,11 @@
   - Async `agy.exe` CLI bridge (`piniance-desktop.exe` -> local Antigravity) with Overlay + Telegram completion reporting.
   - 3-Layer Natural Calendar Context Understanding (cached `gemini-helium`, zero mandatory `[PECUT]` tags) + `get_today_schedule` & native `create_calendar_event` (`CalendarEventsScope`) live voice tools.
   - Single-process static PWA serving from Backend Go (`http://localhost:8090`) + one-click PowerShell daily launcher (`scripts/start-piniance.ps1`) with Rp0 **`-Tunnel`** mode (`cloudflared` HTTPS tunnel + automatic Telegram mobile link push + `/mobile` bot command).
+- **Phase 2F (Current — "Jarvis Reflexes, Browser Pilot & Token Guard"):**
+  - Native `google_search` grounding in `gemini-live-1`, `close_app`, `get_active_window`, `confirm_pending_action`, and `browser_pilot` (CDP Chrome Pilot with Sakura Pink cursor + mini PiNiance head for YouTube Music / YouTube).
+  - Right-Alt (`VK_RMENU`) Hold-to-Talk, remote overlay auto-hide fix, spoken Antigravity result injection over WebRTC DataChannel, and `agy --mode auto --add-dir`.
+  - Live Token & Free-Tier Quota meter (`interaction.status_update.usage` + daily RPD counter) with "Whop whop!" low-quota alert + Cloudflare Named Tunnel (`piniance.den.my.id`) support in launcher.
+- **Phase 2G (Next — UI/UX Overhaul):** Distinct Desktop Dashboard vs Mobile PWA layout + redesigned Desktop Overlay card UX.
 - **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
 - **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
 - **Phase 5 (Future / Vision Automation):** SkyDive-style Computer Use vision-click loop + pink visual PiNiance cursor for native desktop GUI control.

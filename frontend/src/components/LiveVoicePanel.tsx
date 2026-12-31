@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { brainApi } from '../lib/api';
-import { playHoldStart, playReplyReady } from '../lib/sound';
-import type { AvatarExpressionOverride, AvatarMood, TrackedItem } from '../types';
+import { playHoldStart, playNotificationChime, playReplyReady } from '../lib/sound';
+import type { AvatarExpressionOverride, AvatarMood, LiveQuotaInfo, TrackedItem } from '../types';
 import { RadenianceAvatar } from './RadenianceAvatar';
 
 interface Props {
   activeItem?: TrackedItem;
   voiceName: string;
+  liveQuota?: LiveQuotaInfo;
   onRefresh: () => void;
+}
+
+interface SessionUsage {
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
 }
 
 interface TranscriptEntry {
@@ -53,7 +61,7 @@ function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1200): Promise<v
   });
 }
 
-export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
+export function LiveVoicePanel({ activeItem, voiceName, liveQuota, onRefresh }: Props) {
   const [status, setStatus] = useState<'IDLE' | 'CONNECTING' | 'LIVE' | 'ERROR'>('IDLE');
   const [micMode, setMicMode] = useState<MicMode>('hold');
   const [isHolding, setIsHolding] = useState(false);
@@ -62,6 +70,14 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
   const [liveExpr, setLiveExpr] = useState<AvatarExpressionOverride | null>(null);
   const [toolBadge, setToolBadge] = useState('expression: neutral · pose: idle');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
+  const [usage, setUsage] = useState<SessionUsage>({
+    totalTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    thoughtTokens: 0,
+  });
+  const [quotaWarned, setQuotaWarned] = useState(false);
+  const [quotaErrorBanner, setQuotaErrorBanner] = useState('');
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([
     {
       speaker: 'System',
@@ -75,9 +91,13 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const micModeRef = useRef<MicMode>(micMode);
   const statusRef = useRef(status);
+  const pendingConfirmRef = useRef<PendingConfirmAction | null>(pendingConfirm);
+  const quotaWarnedRef = useRef(quotaWarned);
   const transcriptsRef = useRef<Map<string, { source: string; text: string }>>(new Map());
   micModeRef.current = micMode;
   statusRef.current = status;
+  pendingConfirmRef.current = pendingConfirm;
+  quotaWarnedRef.current = quotaWarned;
 
   const appendLine = useCallback((speaker: TranscriptEntry['speaker'], text: string) => {
     setTranscript((prev) => [...prev.slice(-16), { speaker, text }]);
@@ -100,6 +120,9 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
     setIsHolding(false);
     setLiveExpr(null);
     setPendingConfirm(null);
+    setUsage({ totalTokens: 0, inputTokens: 0, outputTokens: 0, thoughtTokens: 0 });
+    setQuotaWarned(false);
+    setQuotaErrorBanner('');
     setToolBadge('expression: neutral · pose: idle');
     setStatus('IDLE');
   }, []);
@@ -177,10 +200,45 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
               if (st === 'idle' || st === 'failed' || st === 'cancelled') {
                 setSpeaking(false);
               }
+              const rawUsage = msg.usage as Record<string, unknown> | undefined;
+              if (rawUsage && typeof rawUsage === 'object') {
+                const nextIn = Number(rawUsage.total_input_tokens || 0);
+                const nextOut = Number(rawUsage.total_output_tokens || 0);
+                const nextThought = Number(rawUsage.total_thought_tokens || 0);
+                const nextTotal = Number(rawUsage.total_tokens || nextIn + nextOut + nextThought);
+                setUsage({
+                  totalTokens: nextTotal,
+                  inputTokens: nextIn,
+                  outputTokens: nextOut,
+                  thoughtTokens: nextThought,
+                });
+                const ctxLimit = liveQuota?.context_limit || 131072;
+                if (!quotaWarnedRef.current && nextIn >= ctxLimit * 0.75) {
+                  setQuotaWarned(true);
+                  playNotificationChime();
+                  setLiveExpr({ expression: 'worried', pose: 'shrug', fx: 'sweat' });
+                  appendLine(
+                    'System',
+                    `Whop whop! Konteks sesi udah ${Math.round((nextIn / ctxLimit) * 100)}% (${nextIn.toLocaleString()} / ${ctxLimit.toLocaleString()} token), Bos!`,
+                  );
+                }
+              }
             }
             if (et === 'error') {
               const errObj = (msg.error as Record<string, unknown>) || {};
-              appendLine('System', `Gemini error: ${String(errObj.message || errObj.code || 'unknown')}`);
+              const code = String(errObj.code || '');
+              const text = String(errObj.message || code || 'unknown');
+              if (
+                code.includes('quota') ||
+                code.includes('rate_limit') ||
+                code.includes('too_many_requests') ||
+                text.toLowerCase().includes('quota')
+              ) {
+                playNotificationChime();
+                setQuotaErrorBanner(`Whop whop! Limit Free Tier tercapai (${code || 'quota'}): ${text}`);
+                setLiveExpr({ expression: 'worried', pose: 'shrug', fx: 'sweat' });
+              }
+              appendLine('System', `Gemini error: ${text}`);
             }
             if (et === 'output.transcript.start') {
               const tid = String(msg.transcript_id || '');
@@ -236,6 +294,33 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
                 setLiveExpr({ expression: expr, pose, fx });
                 setToolBadge(`expression: ${expr}${pose ? ` · pose: ${pose}` : ''}`);
                 replyTool({ ok: true, expression: expr });
+                return;
+              }
+
+              // Voice confirmation gate for pending sensitive actions in PWA too!
+              if (name === 'confirm_pending_action') {
+                const approve = Boolean(args.approve);
+                const pending = pendingConfirmRef.current;
+                if (!pending) {
+                  replyTool({ ok: false, message: 'Tidak ada aksi sensitif yang menunggu konfirmasi.' });
+                  return;
+                }
+                setPendingConfirm(null);
+                if (!approve) {
+                  appendLine('System', `Dibatalkan lewat suara: ${pending.label}`);
+                  setLiveExpr({ expression: 'neutral', pose: 'idle', fx: 'none' });
+                  replyTool({ ok: true, status: 'cancelled' });
+                  return;
+                }
+                try {
+                  const res = await brainApi.executeLiveTool(pending.toolName, { ...pending.args, confirmed: true });
+                  appendLine('System', `Dikonfirmasi lewat suara & dieksekusi: ${pending.label}`);
+                  setLiveExpr({ expression: 'wink', pose: 'okSign', fx: 'ok' });
+                  replyTool(res, res.ok === false);
+                  onRefresh();
+                } catch (confirmErr) {
+                  replyTool({ ok: false, error: String(confirmErr) }, true);
+                }
                 return;
               }
 
@@ -303,6 +388,7 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
         await pc.setRemoteDescription({ type: 'answer', sdp: answer_sdp });
 
         setStatus('LIVE');
+        onRefresh();
         appendLine(
           'System',
           micModeRef.current === 'hold'
@@ -397,6 +483,19 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
             : 'idle';
 
   const latestSpoken = [...transcript].reverse().find((t) => t.speaker === 'PiNiance')?.text;
+  const ctxLimit = liveQuota?.context_limit || 131072;
+  const dailyLimit = liveQuota?.daily_limit || 20;
+  const sessionsToday = liveQuota?.sessions_today ?? 0;
+  const ctxPct = Math.min(100, Math.round((usage.inputTokens / ctxLimit) * 100));
+  const rpdPct = Math.min(100, Math.round((sessionsToday / dailyLimit) * 100));
+  const isLowQuota = ctxPct >= 75 || sessionsToday >= Math.ceil(dailyLimit * 0.8) || Boolean(quotaErrorBanner);
+
+  useEffect(() => {
+    if (sessionsToday >= Math.ceil(dailyLimit * 0.8) && !quotaWarnedRef.current) {
+      setQuotaWarned(true);
+      playNotificationChime();
+    }
+  }, [sessionsToday, dailyLimit]);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -528,6 +627,76 @@ export function LiveVoicePanel({ activeItem, voiceName, onRefresh }: Props) {
           <span className="px-3 py-1 rounded-full text-xs mono bg-[var(--surface-soft)] text-[var(--muted)]">
             gemini-live-1 · {voiceName || 'Puck'}
           </span>
+        </div>
+
+        {/* Real-Time Live Token & Free-Tier Quota Telemetry */}
+        <div
+          className={`rounded-2xl p-3.5 border transition-colors space-y-2.5 ${
+            isLowQuota
+              ? 'border-[var(--pink)] bg-[#ee6b98]/10'
+              : 'border-[var(--border)] bg-[var(--surface-soft)]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[var(--ink)]">
+              Live Token &amp; Kuota Free Tier
+            </span>
+            <span className="mono text-[11px] text-[var(--muted)]">
+              In {usage.inputTokens.toLocaleString()} · Out {usage.outputTokens.toLocaleString()} · Think{' '}
+              {usage.thoughtTokens.toLocaleString()}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--muted)]">Konteks Sesi</span>
+                <span className={`mono font-medium ${ctxPct >= 75 ? 'text-[var(--pink)]' : 'text-[var(--cyan)]'}`}>
+                  {usage.inputTokens.toLocaleString()} / {ctxLimit.toLocaleString()} ({ctxPct}%)
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--surface)] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    ctxPct >= 75 ? 'bg-[var(--pink)]' : 'bg-gradient-to-r from-[#ee6b98] to-[#3eb4d4]'
+                  }`}
+                  style={{ width: `${ctxPct}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--muted)]">Sesi Hari Ini (RPD)</span>
+                <span
+                  className={`mono font-medium ${
+                    sessionsToday >= Math.ceil(dailyLimit * 0.8) ? 'text-[var(--pink)]' : 'text-[var(--ok)]'
+                  }`}
+                >
+                  {sessionsToday} / {dailyLimit} sesi ({rpdPct}%)
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--surface)] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    sessionsToday >= Math.ceil(dailyLimit * 0.8) ? 'bg-[var(--pink)]' : 'bg-[var(--ok)]'
+                  }`}
+                  style={{ width: `${rpdPct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {isLowQuota && (
+            <div className="rounded-xl px-3 py-2 text-xs font-medium bg-[var(--pink)]/15 border border-[var(--pink)]/50 text-[var(--pink)]">
+              {quotaErrorBanner ||
+                `Whop whop! ${
+                  ctxPct >= 75
+                    ? `Konteks sesi udah ${ctxPct}%`
+                    : `Jatah sesi harian udah ${sessionsToday}/${dailyLimit} RPD`
+                } nih, Bos! Hemat sisa kuota atau akhiri sesi kalau sudah kelar.`}
+            </div>
+          )}
         </div>
 
         {errorMsg && (

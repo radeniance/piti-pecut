@@ -177,8 +177,20 @@ func (s *Server) handleGetState(w http.ResponseWriter, r *http.Request) {
 	}
 	items, _ := s.store.ListTrackedItems(r.Context(), 50)
 	drafts, _ := s.store.ListDraftReplies(r.Context(), 20)
-	logs, _ := s.store.ListLogs(r.Context(), 40)
+	logs, _ := s.store.ListLogs(r.Context(), 120)
 	tok, _ := s.store.GetOAuthToken(r.Context(), googleauth.ProviderGoogle)
+
+	todayKey := time.Now().In(s.cfg.Location).Format("2006-01-02")
+	sessionsToday := 0
+	for _, entry := range logs {
+		if entry.Action == "LIVE_SESSION_CREATED" && entry.CreatedAt.In(s.cfg.Location).Format("2006-01-02") == todayKey {
+			sessionsToday++
+		}
+	}
+	recentLogs := logs
+	if len(recentLogs) > 40 {
+		recentLogs = recentLogs[:40]
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":         settings,
@@ -186,9 +198,14 @@ func (s *Server) handleGetState(w http.ResponseWriter, r *http.Request) {
 		"telegram_enabled": s.cfg.HasTelegram(),
 		"twilio_enabled":   s.cfg.HasTwilio(),
 		"gemini_enabled":   s.cfg.GeminiAPIKey != "",
-		"items":            nonNilSlice(items),
-		"drafts":           nonNilSlice(drafts),
-		"logs":             nonNilSlice(logs),
+		"live_quota": map[string]any{
+			"sessions_today": sessionsToday,
+			"daily_limit":    20,
+			"context_limit":  131072,
+		},
+		"items":  nonNilSlice(items),
+		"drafts": nonNilSlice(drafts),
+		"logs":   nonNilSlice(recentLogs),
 	})
 }
 
@@ -537,6 +554,11 @@ func (s *Server) handleCreateLiveSession(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	_ = s.store.AppendLog(r.Context(), nil, "LIVE_SESSION_CREATED", map[string]any{
+		"mode":  req.Mode,
+		"voice": creds.Voice,
+		"model": creds.Model,
+	})
 	writeJSON(w, http.StatusOK, creds)
 }
 
@@ -645,6 +667,114 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"status":  "executed",
 			"apps":    apps,
 			"message": "Perintah open_app dikirim ke Desktop Overlay yang aktif.",
+		})
+
+	case "close_app":
+		var apps []string
+		if rawList, ok := req.Args["apps"].([]any); ok {
+			for _, v := range rawList {
+				if name, ok := v.(string); ok {
+					clean := strings.ToLower(strings.TrimSpace(name))
+					if isClosableApp(clean) {
+						apps = append(apps, clean)
+					}
+				}
+			}
+		}
+		if single, ok := req.Args["app"].(string); ok {
+			clean := strings.ToLower(strings.TrimSpace(single))
+			if isClosableApp(clean) {
+				apps = append(apps, clean)
+			}
+		}
+		if len(apps) == 0 {
+			writeError(w, http.StatusBadRequest, "no closable whitelisted apps provided")
+			return
+		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"apps":    apps,
+				"message": "Desktop Overlay (piniance-desktop.exe) belum aktif, tidak bisa menutup aplikasi di laptop.",
+			})
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_CLOSE_APP", map[string]any{"apps": apps})
+		s.hub.BroadcastEvent("laptop_close_app", map[string]any{"apps": apps})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "executed",
+			"apps":    apps,
+			"message": "Perintah close_app dikirim ke Desktop Overlay yang aktif.",
+		})
+
+	case "get_active_window":
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"message": "Desktop Overlay belum aktif sehingga tidak bisa membaca jendela aktif di laptop.",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "overlay_only",
+			"message": "Gunakan PiNiance Desktop Overlay (Right Alt) di laptop untuk inspeksi jendela aktif secara instan.",
+		})
+
+	case "browser_pilot":
+		action, _ := req.Args["action"].(string)
+		action = strings.ToLower(strings.TrimSpace(action))
+		allowedActions := map[string]bool{
+			"yt_music_play":      true,
+			"yt_music_queue":     true,
+			"youtube_play":       true,
+			"open_and_highlight": true,
+		}
+		if !allowedActions[action] {
+			writeError(w, http.StatusBadRequest, "unsupported browser_pilot action")
+			return
+		}
+		query, _ := req.Args["query"].(string)
+		targetURL, _ := req.Args["url"].(string)
+		if action == "open_and_highlight" && !isAllowedOpenURL(targetURL) {
+			writeError(w, http.StatusBadRequest, "url is not in the safe allowlist")
+			return
+		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"message": "Desktop Overlay belum aktif, Browser Pilot tidak bisa dijalankan di laptop.",
+			})
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "LAPTOP_BROWSER_PILOT", map[string]any{
+			"action": action,
+			"query":  strings.TrimSpace(query),
+			"url":    strings.TrimSpace(targetURL),
+		})
+		s.hub.BroadcastEvent("laptop_browser_pilot", map[string]any{
+			"action": action,
+			"query":  strings.TrimSpace(query),
+			"url":    strings.TrimSpace(targetURL),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "dispatched",
+			"action":  action,
+			"query":   strings.TrimSpace(query),
+			"message": "Perintah Browser Pilot dikirim ke Chrome PiNiance di laptop Bos.",
+		})
+
+	case "confirm_pending_action":
+		approve, _ := req.Args["approve"].(bool)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"approve": approve,
+			"message": "Keputusan konfirmasi dicatat.",
 		})
 
 	case "open_url":
@@ -1036,6 +1166,14 @@ func isWhitelistedApp(name string) bool {
 	allowed := map[string]bool{
 		"chrome": true, "whatsapp": true, "spotify": true, "vscode": true,
 		"discord": true, "explorer": true, "notepad": true, "terminal": true, "calculator": true,
+	}
+	return allowed[name]
+}
+
+func isClosableApp(name string) bool {
+	allowed := map[string]bool{
+		"chrome": true, "whatsapp": true, "spotify": true, "vscode": true,
+		"discord": true, "notepad": true, "terminal": true, "calculator": true,
 	}
 	return allowed[name]
 }

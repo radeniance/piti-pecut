@@ -511,6 +511,7 @@ export function App() {
           <LiveVoicePanel
             activeItem={activeVoiceItem}
             voiceName={currentVoice}
+            liveQuota={state?.live_quota}
             onRefresh={() => void refresh()}
           />
         )}
