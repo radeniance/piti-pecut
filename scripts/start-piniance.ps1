@@ -82,6 +82,7 @@ $Port = Get-DotEnvValue $EnvFile "PORT" "8090"
 $ApiSecret = Get-DotEnvValue $EnvFile "API_SECRET" "dev-local-secret"
 $NamedTunnelName = Get-DotEnvValue $EnvFile "CLOUDFLARE_TUNNEL_NAME" ""
 $NamedTunnelUrl = Get-DotEnvValue $EnvFile "CLOUDFLARE_TUNNEL_URL" ""
+$MobilePwaUrl = (Get-DotEnvValue $EnvFile "MOBILE_PWA_URL" "https://piniance-pwa.pages.dev").TrimEnd("/")
 $LocalBase = "http://localhost:$Port"
 $TunnelUrl = $null
 
@@ -121,9 +122,14 @@ if ($Tunnel) {
     if (-not $TunnelUrl) {
         Write-Warning "Cloudflare Tunnel URL not detected within 20s (check $TunnelLog). Continuing locally."
     } else {
-        # Override PUBLIC_BASE_URL & FRONTEND_ORIGIN for Mobile PWA & Telegram while pinning Google OAuth callback to localhost!
+        # Point FRONTEND_ORIGIN to the permanent Cloudflare Pages PWA so phone localStorage (API_SECRET) never resets,
+        # while PUBLIC_BASE_URL carries the live backend tunnel and Google OAuth stays pinned to localhost!
         $env:PUBLIC_BASE_URL = $TunnelUrl
-        $env:FRONTEND_ORIGIN = $TunnelUrl
+        if ($MobilePwaUrl -ne "" -and $MobilePwaUrl.StartsWith("https://")) {
+            $env:FRONTEND_ORIGIN = $MobilePwaUrl
+        } else {
+            $env:FRONTEND_ORIGIN = $TunnelUrl
+        }
         $env:GOOGLE_REDIRECT_URL = "$LocalBase/auth/google/callback"
     }
 } else {
@@ -170,7 +176,12 @@ Write-Host ""
 Write-Host "PiNiance Jarvis is LIVE!" -ForegroundColor Cyan
 Write-Host "  Desktop Local : $LocalBase  (served directly by Go Brain, 0 npm run dev)" -ForegroundColor White
 if ($TunnelUrl) {
-    Write-Host "  Mobile HTTPS  : $TunnelUrl/?tab=voice  (also sent to your Telegram!)" -ForegroundColor Green
+    $displayMobile = if ($MobilePwaUrl -ne "" -and $MobilePwaUrl.StartsWith("https://") -and $MobilePwaUrl -ne $TunnelUrl) {
+        "$MobilePwaUrl/?tab=voice&api=$TunnelUrl"
+    } else {
+        "$TunnelUrl/?tab=voice"
+    }
+    Write-Host "  Mobile PWA    : $displayMobile  (also sent to your Telegram!)" -ForegroundColor Green
 } else {
     Write-Host "  Mobile Tunnel : Run '.\scripts\start-piniance.ps1 -Tunnel' when heading out!" -ForegroundColor DarkGray
 }

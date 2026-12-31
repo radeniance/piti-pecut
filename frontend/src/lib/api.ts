@@ -10,14 +10,40 @@ import type {
 const LS_BASE = 'piniance_api_base';
 const LS_SECRET = 'piniance_api_secret';
 
+function syncApiBaseFromQuery(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const url = new URL(window.location.href);
+    const param = (url.searchParams.get('api') || '').trim().replace(/\/+$/, '');
+    if (!param) return null;
+    if (
+      param.startsWith('https://') ||
+      param.startsWith('http://localhost:') ||
+      param.startsWith('http://127.0.0.1:')
+    ) {
+      localStorage.setItem(LS_BASE, param);
+      url.searchParams.delete('api');
+      const cleanPath = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState({}, '', cleanPath || '/');
+      return param;
+    }
+  } catch {
+    // Ignore malformed query string
+  }
+  return null;
+}
+
 export function getApiConfig(): { baseUrl: string; secret: string } {
+  const syncedFromQuery = syncApiBaseFromQuery();
   const defaultOrigin =
     typeof window !== 'undefined' &&
     window.location.origin.startsWith('http') &&
-    window.location.port !== '5173'
+    window.location.port !== '5173' &&
+    !window.location.hostname.endsWith('.pages.dev')
       ? window.location.origin
       : 'http://localhost:8090';
   const baseUrl = (
+    syncedFromQuery ||
     localStorage.getItem(LS_BASE) ||
     import.meta.env.VITE_API_BASE_URL ||
     defaultOrigin

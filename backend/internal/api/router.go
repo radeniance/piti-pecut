@@ -1121,11 +1121,16 @@ func (s *Server) handleMobileAnnounce(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.store.AppendLog(r.Context(), nil, "MOBILE_TUNNEL_READY", map[string]any{"url": targetURL})
+	mobileLink := targetURL + "/?tab=voice"
+	front := strings.TrimRight(strings.TrimSpace(s.cfg.FrontendOrigin), "/")
+	if strings.HasPrefix(front, "https://") && front != targetURL {
+		mobileLink = fmt.Sprintf("%s/?tab=voice&api=%s", front, targetURL)
+	}
 	if s.notifier != nil {
-		msg := fmt.Sprintf("📱 PiNiance Mobile PWA Aktif!\nTap link ini di HP (bisa Add to Home Screen & langsung Hold-to-Talk):\n%s/?tab=voice", targetURL)
+		msg := fmt.Sprintf("📱 PiNiance Mobile PWA Aktif!\nTap link ini di HP (URL backend otomatis ke-update, API Secret tetap tersimpan):\n%s", mobileLink)
 		_ = s.notifier.SendText(r.Context(), msg)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": targetURL})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": targetURL, "mobile_link": mobileLink})
 }
 
 func resolveStaticDistDir(configured string) string {
@@ -1253,6 +1258,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" && (origin == s.cfg.FrontendOrigin ||
 			origin == s.cfg.PublicBaseURL ||
 			strings.HasSuffix(origin, ".trycloudflare.com") ||
+			strings.HasSuffix(origin, ".pages.dev") ||
 			strings.HasPrefix(origin, "http://localhost:") ||
 			strings.HasPrefix(origin, "http://127.0.0.1:") ||
 			origin == "http://tauri.localhost" ||
