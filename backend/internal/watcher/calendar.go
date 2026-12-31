@@ -39,6 +39,61 @@ type UpcomingEvent struct {
 	Location   string    `json:"location,omitempty"`
 	MeetingURL string    `json:"meeting_url,omitempty"`
 	AllDay     bool      `json:"all_day,omitempty"`
+	HTMLURL    string    `json:"html_url,omitempty"`
+}
+
+// CreateEventInput holds validated fields for creating a new Google Calendar event.
+type CreateEventInput struct {
+	Title       string
+	Description string
+	Location    string
+	StartTime   time.Time
+	EndTime     time.Time
+	TimeZone    string
+}
+
+// CreateEvent inserts a new timed event into the owner's primary Google Calendar.
+func (w *CalendarWatcher) CreateEvent(ctx context.Context, in CreateEventInput) (*UpcomingEvent, error) {
+	httpClient, err := w.auth.HTTPClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := calendar.NewService(ctx, option.WithHTTPClient(httpClient))
+	if err != nil {
+		return nil, fmt.Errorf("create calendar service: %w", err)
+	}
+
+	tz := strings.TrimSpace(in.TimeZone)
+	if tz == "" {
+		tz = "Asia/Jakarta"
+	}
+	ev := &calendar.Event{
+		Summary:     strings.TrimSpace(in.Title),
+		Description: strings.TrimSpace(in.Description),
+		Location:    strings.TrimSpace(in.Location),
+		Start: &calendar.EventDateTime{
+			DateTime: in.StartTime.Format(time.RFC3339),
+			TimeZone: tz,
+		},
+		End: &calendar.EventDateTime{
+			DateTime: in.EndTime.Format(time.RFC3339),
+			TimeZone: tz,
+		},
+	}
+
+	created, err := srv.Events.Insert("primary", ev).Do()
+	if err != nil {
+		return nil, fmt.Errorf("insert calendar event: %w", err)
+	}
+
+	return &UpcomingEvent{
+		ID:        created.Id,
+		Title:     created.Summary,
+		StartTime: in.StartTime,
+		EndTime:   in.EndTime,
+		Location:  created.Location,
+		HTMLURL:   created.HtmlLink,
+	}, nil
 }
 
 // EvaluateCalendarEvent implements Layer 1 of PiNiance's 3-Layer Natural Calendar Filter:

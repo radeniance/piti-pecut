@@ -110,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/live/session", s.requireSecret(http.HandlerFunc(s.handleCreateLiveSession)))
 	mux.Handle("POST /api/live/tool-call", s.requireSecret(http.HandlerFunc(s.handleLiveToolCall)))
 	mux.Handle("POST /api/antigravity/report", s.requireSecret(http.HandlerFunc(s.handleAntigravityReport)))
+	mux.Handle("POST /api/mobile/announce", s.requireSecret(http.HandlerFunc(s.handleMobileAnnounce)))
 
 	// Serve compiled static PWA directly on Backend port for daily-driver single-process ergonomics.
 	if distDir := resolveStaticDistDir(s.cfg.FrontendDistDir); distDir != "" {
@@ -752,6 +753,119 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"tracked_items":    nonNilSlice(items),
 		})
 
+	case "create_calendar_event":
+		title, _ := req.Args["title"].(string)
+		title = strings.TrimSpace(title)
+		startRaw, _ := req.Args["start_time"].(string)
+		startRaw = strings.TrimSpace(startRaw)
+		if title == "" || startRaw == "" {
+			writeError(w, http.StatusBadRequest, "title and start_time are required")
+			return
+		}
+		startTime, err := parseFlexibleLocalTime(startRaw, s.cfg.Location)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid start_time format; use RFC3339 e.g. 2026-12-31T10:00:00+07:00")
+			return
+		}
+		durMins := 60
+		if dFloat, ok := req.Args["duration_minutes"].(float64); ok && int(dFloat) > 0 {
+			durMins = int(dFloat)
+			if durMins < 15 {
+				durMins = 15
+			}
+			if durMins > 480 {
+				durMins = 480
+			}
+		}
+		endTime := startTime.Add(time.Duration(durMins) * time.Minute)
+		description, _ := req.Args["description"].(string)
+		location, _ := req.Args["location"].(string)
+		trackReminder := true
+		if tr, ok := req.Args["track_reminder"].(bool); ok {
+			trackReminder = tr
+		}
+
+		var createdEvent *watcher.UpcomingEvent
+		googleSynced := false
+		if s.calendar != nil && s.authMgr != nil && s.authMgr.Enabled() {
+			ev, err := s.calendar.CreateEvent(r.Context(), watcher.CreateEventInput{
+				Title:       title,
+				Description: description,
+				Location:    location,
+				StartTime:   startTime,
+				EndTime:     endTime,
+				TimeZone:    s.cfg.Timezone,
+			})
+			if err != nil {
+				errMsg := err.Error()
+				if strings.Contains(strings.ToLower(errMsg), "insufficient") || strings.Contains(errMsg, "403") {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok":           false,
+						"status":       "reauth_required",
+						"reauth_url":   s.cfg.PublicBaseURL + "/auth/google/login",
+						"message":      "Izin Google Calendar perlu diperbarui sekali untuk bisa membuat jadwal baru. Minta Bos buka /auth/google/login dulu.",
+					})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":      false,
+					"status":  "google_calendar_error",
+					"message": "Gagal menyimpan ke Google Calendar: " + errMsg,
+				})
+				return
+			}
+			createdEvent = ev
+			googleSynced = true
+		}
+
+		var trackedItem *domain.TrackedItem
+		if trackReminder {
+			extID := "voicecal:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			if createdEvent != nil && createdEvent.ID != "" {
+				extID = "gcal:" + createdEvent.ID
+			}
+			stCopy := startTime
+			tier := domain.Tier1Scheduled
+			nextAt := startTime.Add(-60 * time.Minute)
+			if time.Until(startTime) <= 60*time.Minute {
+				tier = domain.Tier3Critical
+				nextAt = time.Now()
+			}
+			saved, _, saveErr := s.store.UpsertTrackedItem(r.Context(), domain.TrackedItem{
+				Source:      domain.SourceCalendar,
+				ExternalID:  extID,
+				Title:       title,
+				Summary:     strings.TrimSpace(description),
+				EventTime:   &stCopy,
+				Tier:        tier,
+				Status:      domain.StatusPending,
+				NextNotifAt: nextAt,
+			})
+			if saveErr == nil {
+				trackedItem = &saved
+				id := saved.ID
+				_ = s.store.AppendLog(r.Context(), &id, "CALENDAR_EVENT_CREATED", map[string]any{
+					"title":         title,
+					"start_time":    startTime.Format(time.RFC3339),
+					"google_synced": googleSynced,
+				})
+				s.hub.BroadcastEvent("item_updated", saved)
+			}
+		}
+
+		msg := fmt.Sprintf("Jadwal '%s' (%s) sudah dicatat.", title, startTime.In(s.cfg.Location).Format("02 Jan 15:04 WIB"))
+		if googleSynced {
+			msg = fmt.Sprintf("Jadwal '%s' (%s) sudah masuk ke Google Calendar kamu, Bos!", title, startTime.In(s.cfg.Location).Format("02 Jan 15:04 WIB"))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"status":        "created",
+			"google_synced": googleSynced,
+			"event":         createdEvent,
+			"tracked_item":  trackedItem,
+			"message":       msg,
+		})
+
 	case "delegate_to_antigravity":
 		task, _ := req.Args["task"].(string)
 		task = strings.TrimSpace(task)
@@ -855,10 +969,33 @@ func (s *Server) handleAntigravityReport(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"logged":  action,
+		"ok":       true,
+		"logged":   action,
 		"notified": s.notifier != nil,
 	})
+}
+
+// handleMobileAnnounce pushes the active HTTPS tunnel URL to Telegram so Bos can open the Mobile PWA in 1 tap.
+func (s *Server) handleMobileAnnounce(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	targetURL := strings.TrimRight(strings.TrimSpace(req.URL), "/")
+	if targetURL == "" {
+		targetURL = strings.TrimRight(s.cfg.PublicBaseURL, "/")
+	}
+	if !strings.HasPrefix(targetURL, "https://") {
+		writeError(w, http.StatusBadRequest, "https tunnel url is required")
+		return
+	}
+
+	_ = s.store.AppendLog(r.Context(), nil, "MOBILE_TUNNEL_READY", map[string]any{"url": targetURL})
+	if s.notifier != nil {
+		msg := fmt.Sprintf("📱 PiNiance Mobile PWA Aktif!\nTap link ini di HP (bisa Add to Home Screen & langsung Hold-to-Talk):\n%s/?tab=voice", targetURL)
+		_ = s.notifier.SendText(r.Context(), msg)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": targetURL})
 }
 
 func resolveStaticDistDir(configured string) string {
@@ -976,6 +1113,8 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" && (origin == s.cfg.FrontendOrigin ||
+			origin == s.cfg.PublicBaseURL ||
+			strings.HasSuffix(origin, ".trycloudflare.com") ||
 			strings.HasPrefix(origin, "http://localhost:") ||
 			strings.HasPrefix(origin, "http://127.0.0.1:") ||
 			origin == "http://tauri.localhost" ||
@@ -1009,4 +1148,25 @@ func nonNilSlice[T any](in []T) []T {
 		return []T{}
 	}
 	return in
+}
+
+func parseFlexibleLocalTime(raw string, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.FixedZone("WIB", 7*3600)
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, nil
+	}
+	layouts := []string{
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, raw, loc); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("cannot parse time %q", raw)
 }

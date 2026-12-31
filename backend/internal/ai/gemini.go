@@ -248,12 +248,16 @@ Batasan & Kontrol Laptop:
 - Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
 - Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, dll), panggil tool open_url.
 - Untuk mengecek jadwal atau agenda Bos hari ini / 24 jam ke depan dari Google Calendar dan daftar pantauan, panggil tool get_today_schedule.
+- Untuk membuat jadwal/agenda baru di Google Calendar Bos (misal "jadwalin bimbingan besok jam 10"), panggil tool create_calendar_event dengan format start_time RFC3339 zona WIB (+07:00). Jika durasi tidak disebut, gunakan default 60 menit.
 - Untuk kontrol volume/musik, panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
 - Untuk tugas kompleks di laptop/browser (cek modul LMS, rapihin Drive, cek error repo/email), panggil delegate_to_antigravity agar Antigravity lokal yang mengeksekusi memakai kuota Google AI Pro Bos.
 - KEJUJURAN WAJIB: JANGAN pernah mengarang bahwa tugas sedang diproses di belakang layar jika hasil tool mengembalikan ok=false atau status="desktop_offline". Sampaikan jujur ke Bos bahwa Desktop Overlay (piniance-desktop.exe) belum jalan atau sedang offline.
 - Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
 - Untuk membalas email/pesan, SELALU bacakan drafnya dulu dan tunggu konfirmasi eksplisit Bos sebelum kirim.`
+
+	nowWIB := time.Now().In(time.FixedZone("WIB", 7*3600))
+	base += "\n\nWaktu Lokal Sekarang: " + nowWIB.Format("Monday, 02 Jan 2006 15:04:05 -07:00 (WIB)")
 
 	if strings.TrimSpace(customPersona) != "" {
 		base += "\n\nPreferensi Gaya Tambahan dari Bos:\n" + strings.TrimSpace(customPersona)
@@ -436,6 +440,41 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 							"description": "Optional lookahead window in hours (default 24, max 72).",
 						},
 					},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "create_calendar_event",
+				"description": "Create a new timed event directly in Bos's Google Calendar and optionally start tracking reminders for it.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title": map[string]any{
+							"type":        "string",
+							"description": "Clear event title, e.g. 'Bimbingan Dosen ERP' or 'Praktikum SAP'.",
+						},
+						"start_time": map[string]any{
+							"type":        "string",
+							"description": "Event start timestamp in RFC3339 WIB format, e.g. '2026-12-31T10:00:00+07:00'.",
+						},
+						"duration_minutes": map[string]any{
+							"type":        "integer",
+							"description": "Duration in minutes (default 60).",
+						},
+						"description": map[string]any{
+							"type":        "string",
+							"description": "Optional notes or agenda details.",
+						},
+						"location": map[string]any{
+							"type":        "string",
+							"description": "Optional room, place, or meeting link.",
+						},
+						"track_reminder": map[string]any{
+							"type":        "boolean",
+							"description": "Whether PiNiance should also proactively remind Bos before this event (default true).",
+						},
+					},
+					"required": []string{"title", "start_time"},
 				},
 			},
 			{

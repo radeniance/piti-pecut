@@ -32,7 +32,7 @@
 - **Default Voice:** **`Puck`** (male upbeat studio voice on `gemini-live-1`, `id-ID`), switchable at runtime via Settings (`Puck`, `Zubenelgenubi`, `Fenrir`, `Charon`, `Orus`).
 - **Default Persona Style:** Jarvis-inspired companion addressing the user as **"Bos"** using natural **"aku / kamu"** Indonesian mixed with crisp English tech terms, with occasional dry/satirical humor matched to context.
 - **Live Expression Sync (`set_avatar_expression`):** Real-time mapping to `RadenianceRig`'s 10 expressions, 14 poses, and 8 comic FX on both PWA and Desktop Overlay.
-- **Live Schedule Awareness (`get_today_schedule`):** PiNiance can read upcoming Google Calendar events (next 24h) + active tracked items directly when Bos asks verbally about today's schedule.
+- **Live Schedule Awareness & Creation (`get_today_schedule` & `create_calendar_event`):** PiNiance can read upcoming Google Calendar events (next 24h) + active tracked items AND create new timed Google Calendar events natively in `<1s` via `CalendarEventsScope` (with automatic local WIB timezone grounding and reminder tracking).
 
 ### 3.2 Persistent Audio-Only Live Voice & Zero Token Waste
 - **Audio-Only Privacy:** Never streams screen/camera frames to `gemini-live-1`.
@@ -64,10 +64,10 @@
 
 ## 4. Phased Delivery Roadmap
 - **Phase 1, 2, 2C (Complete):** Go Brain (`backend/`), Supabase Postgres, Google Calendar/Gmail OAuth2, Telegram Bot, Soft Minimalist PWA (`frontend/`), native Tauri v2 Desktop Overlay (`desktop/`), male `Puck` voice, live `RadenianceRig` expressions, binary WebRTC DataChannel decoding, and whitelisted laptop control.
-- **Phase 2D (Current — "Jarvis Is Real"):**
+- **Phase 2D & 2E (Complete — "Jarvis Is Real" + Mobile Remote Rp0):**
   - Async `agy.exe` CLI bridge (`piniance-desktop.exe` -> local Antigravity) with Overlay + Telegram completion reporting.
-  - 3-Layer Natural Calendar Context Understanding (cached `gemini-helium`, zero mandatory `[PECUT]` tags) + `get_today_schedule` live voice tool.
-  - Single-process static PWA serving from Backend Go (`http://localhost:8090`) + one-click PowerShell daily launcher (`scripts/start-piniance.ps1`).
+  - 3-Layer Natural Calendar Context Understanding (cached `gemini-helium`, zero mandatory `[PECUT]` tags) + `get_today_schedule` & native `create_calendar_event` (`CalendarEventsScope`) live voice tools.
+  - Single-process static PWA serving from Backend Go (`http://localhost:8090`) + one-click PowerShell daily launcher (`scripts/start-piniance.ps1`) with Rp0 **`-Tunnel`** mode (`cloudflared` HTTPS tunnel + automatic Telegram mobile link push + `/mobile` bot command).
 - **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
 - **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
 - **Phase 5 (Future / Vision Automation):** SkyDive-style Computer Use vision-click loop + pink visual PiNiance cursor for native desktop GUI control.

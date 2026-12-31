@@ -69,22 +69,30 @@ func (b *TelegramBot) SendEscalationAlert(ctx context.Context, item domain.Track
 		sb.WriteString("\n⚠️ _Notif terakhir! Kalau nggak dikonfirm, PiNiance bakal nelpon HP kamu._")
 	}
 
-	voiceURL := fmt.Sprintf("%s/?tab=voice&item=%d", strings.TrimRight(b.cfg.FrontendOrigin, "/"), item.ID)
+	voiceBase := strings.TrimRight(b.cfg.FrontendOrigin, "/")
+	if strings.HasPrefix(b.cfg.PublicBaseURL, "https://") {
+		voiceBase = strings.TrimRight(b.cfg.PublicBaseURL, "/")
+	}
+
+	rows := [][]map[string]string{
+		{
+			{"text": "✅ OK, Liat", "callback_data": fmt.Sprintf("act:confirm:%d", item.ID)},
+			{"text": "🏃 OTW", "callback_data": fmt.Sprintf("act:otw:%d", item.ID)},
+		},
+		{
+			{"text": "⏰ Snooze 10m", "callback_data": fmt.Sprintf("act:snooze:%d", item.ID)},
+			{"text": "❌ Skip", "callback_data": fmt.Sprintf("act:decline:%d", item.ID)},
+		},
+	}
+	if strings.HasPrefix(voiceBase, "https://") {
+		voiceURL := fmt.Sprintf("%s/?tab=voice&item=%d", voiceBase, item.ID)
+		rows = append(rows, []map[string]string{
+			{"text": "🎙️ Live Voice PiNiance (Rp0)", "url": voiceURL},
+		})
+	}
 
 	keyboard := map[string]any{
-		"inline_keyboard": [][]map[string]string{
-			{
-				{"text": "✅ OK, Liat", "callback_data": fmt.Sprintf("act:confirm:%d", item.ID)},
-				{"text": "🏃 OTW", "callback_data": fmt.Sprintf("act:otw:%d", item.ID)},
-			},
-			{
-				{"text": "⏰ Snooze 10m", "callback_data": fmt.Sprintf("act:snooze:%d", item.ID)},
-				{"text": "❌ Skip", "callback_data": fmt.Sprintf("act:decline:%d", item.ID)},
-			},
-			{
-				{"text": "🎙️ Live Voice PiNiance (Rp0)", "url": voiceURL},
-			},
-		},
+		"inline_keyboard": rows,
 	}
 
 	return b.sendMessage(ctx, b.cfg.TelegramOwnerChatID, sb.String(), keyboard)
@@ -178,6 +186,14 @@ func (b *TelegramBot) handleUpdate(ctx context.Context, u tgUpdate) {
 		_, _ = b.store.SetMuted(ctx, false)
 		_ = b.store.AppendLog(ctx, nil, "KILL_SWITCH_ARMED", map[string]any{"via": "telegram"})
 		_ = b.SendText(ctx, "🔔 PiNiance kembali ARMED dan memantau jadwal kamu.")
+
+	case strings.HasPrefix(text, "/mobile"):
+		if strings.HasPrefix(b.cfg.PublicBaseURL, "https://") {
+			liveURL := strings.TrimRight(b.cfg.PublicBaseURL, "/") + "/?tab=voice"
+			_ = b.SendText(ctx, fmt.Sprintf("📱 *PiNiance Mobile PWA (Live HTTPS)*\nBuka langsung di browser HP (bisa Add to Home Screen):\n%s", liveURL))
+		} else {
+			_ = b.SendText(ctx, "📱 Tunnel HTTPS belum aktif. Jalankan `.\\scripts\\start-piniance.ps1 -Tunnel` di laptop biar bisa buka Live Voice PWA dari HP di luar rumah!")
+		}
 
 	case strings.HasPrefix(text, "/home"):
 		if b.engine != nil {

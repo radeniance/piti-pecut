@@ -31,7 +31,7 @@ func NewManager(cfg *config.Config, store db.Store) *Manager {
 		RedirectURL:  cfg.GoogleRedirectURL,
 		Endpoint:     google.Endpoint,
 		Scopes: []string{
-			calendar.CalendarReadonlyScope,
+			calendar.CalendarEventsScope,
 			gmail.GmailModifyScope,
 			gmail.GmailComposeScope,
 		},

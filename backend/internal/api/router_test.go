@@ -205,7 +205,25 @@ func TestAPI_EndToEndFlow(t *testing.T) {
 		t.Fatalf("expected get_today_schedule ok=true, got %d %+v", schedRes.StatusCode, schedOut)
 	}
 
-	// 10. Antigravity completion report logs and pushes notification
+	// 10. create_calendar_event live tool validates & creates tracked reminder (and Google Calendar when linked)
+	futureStart := time.Now().Add(3 * time.Hour).Format("2006-01-02T15:04:05")
+	calRes := doReq(http.MethodPost, "/api/live/tool-call", map[string]any{
+		"name": "create_calendar_event",
+		"args": map[string]any{
+			"title":            "Bimbingan Dosen ERP",
+			"start_time":       futureStart,
+			"duration_minutes": 45,
+			"description":      "Review BAB 2",
+		},
+	})
+	defer calRes.Body.Close()
+	var calOut map[string]any
+	_ = json.NewDecoder(calRes.Body).Decode(&calOut)
+	if calRes.StatusCode != http.StatusOK || calOut["ok"] != true || calOut["status"] != "created" {
+		t.Fatalf("expected create_calendar_event status=created, got %d %+v", calRes.StatusCode, calOut)
+	}
+
+	// 11. Antigravity completion report logs and pushes notification
 	fakeTG := &stubNotifier{}
 	srv.AttachNotifier(fakeTG)
 	repRes := doReq(http.MethodPost, "/api/antigravity/report", map[string]any{
