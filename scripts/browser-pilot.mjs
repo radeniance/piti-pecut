@@ -163,7 +163,11 @@ class CDPClient {
       awaitPromise: true,
     });
     if (res.exceptionDetails) {
-      throw new Error(res.exceptionDetails.text || 'JS evaluation failed');
+      const detail =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        'JS evaluation failed';
+      throw new Error(detail);
     }
     return res.result ? res.result.value : undefined;
   }
@@ -196,7 +200,7 @@ class CDPClient {
             display: flex;
             align-items: flex-start;
             gap: 6px;
-            transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 300ms ease;
+            transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
             font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
           }
           #__piniance_pilot_pill__ {
@@ -237,25 +241,49 @@ class CDPClient {
 
       let root = document.getElementById('__piniance_pilot_cursor__');
       if (!root) {
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const svgEl = (tag, attrs) => {
+          const n = document.createElementNS(SVG_NS, tag);
+          for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+          return n;
+        };
+
         root = document.createElement('div');
         root.id = '__piniance_pilot_cursor__';
-        root.innerHTML = \`
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter: drop-shadow(0 3px 8px rgba(238,107,152,0.75)); flex-shrink:0;">
-            <path d="M4 2.5L20.5 11.2L13 13.4L10.3 20.8L4 2.5Z" fill="#EE6B98" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
-          </svg>
-          <div id="__piniance_pilot_pill__">
-            <svg width="20" height="20" viewBox="0 0 32 32" style="border-radius:999px; background:#1B222C; flex-shrink:0;">
-              <circle cx="16" cy="16" r="15" fill="#1F2633" stroke="#3EB4D4" stroke-width="1.5"/>
-              <path d="M7 15C7 9 11 6 16 6C21 6 25 9 25 15V17H7V15Z" fill="#2A3447"/>
-              <circle cx="16" cy="17.5" r="7.5" fill="#FFE0C8"/>
-              <rect x="10" y="15" width="5" height="4" rx="1.4" fill="#111" stroke="#3EB4D4" stroke-width="1"/>
-              <rect x="17" y="15" width="5" height="4" rx="1.4" fill="#111" stroke="#3EB4D4" stroke-width="1"/>
-              <line x1="15" y1="17" x2="17" y2="17" stroke="#3EB4D4" stroke-width="1"/>
-              <path d="M13.5 21.5Q16 23.4 18.5 21.5" stroke="#EE6B98" stroke-width="1.5" fill="none" stroke-linecap="round"/>
-            </svg>
-            <span id="__piniance_pilot_text__"></span>
-          </div>
-        \`;
+
+        const arrow = svgEl('svg', { width: 24, height: 24, viewBox: '0 0 24 24', fill: 'none' });
+        arrow.style.filter = 'drop-shadow(0 3px 8px rgba(238,107,152,0.75))';
+        arrow.style.flexShrink = '0';
+        arrow.appendChild(svgEl('path', {
+          d: 'M4 2.5L20.5 11.2L13 13.4L10.3 20.8L4 2.5Z',
+          fill: '#EE6B98',
+          stroke: '#FFFFFF',
+          'stroke-width': '1.8',
+          'stroke-linejoin': 'round',
+        }));
+
+        const pill = document.createElement('div');
+        pill.id = '__piniance_pilot_pill__';
+
+        const head = svgEl('svg', { width: 20, height: 20, viewBox: '0 0 32 32' });
+        head.style.borderRadius = '999px';
+        head.style.background = '#1B222C';
+        head.style.flexShrink = '0';
+        head.appendChild(svgEl('circle', { cx: 16, cy: 16, r: 15, fill: '#1F2633', stroke: '#3EB4D4', 'stroke-width': '1.5' }));
+        head.appendChild(svgEl('path', { d: 'M7 15C7 9 11 6 16 6C21 6 25 9 25 15V17H7V15Z', fill: '#2A3447' }));
+        head.appendChild(svgEl('circle', { cx: 16, cy: 17.5, r: 7.5, fill: '#FFE0C8' }));
+        head.appendChild(svgEl('rect', { x: 10, y: 15, width: 5, height: 4, rx: 1.4, fill: '#111', stroke: '#3EB4D4', 'stroke-width': '1' }));
+        head.appendChild(svgEl('rect', { x: 17, y: 15, width: 5, height: 4, rx: 1.4, fill: '#111', stroke: '#3EB4D4', 'stroke-width': '1' }));
+        head.appendChild(svgEl('line', { x1: 15, y1: 17, x2: 17, y2: 17, stroke: '#3EB4D4', 'stroke-width': '1' }));
+        head.appendChild(svgEl('path', { d: 'M13.5 21.5Q16 23.4 18.5 21.5', stroke: '#EE6B98', 'stroke-width': '1.5', fill: 'none', 'stroke-linecap': 'round' }));
+
+        const txt = document.createElement('span');
+        txt.id = '__piniance_pilot_text__';
+
+        pill.appendChild(head);
+        pill.appendChild(txt);
+        root.appendChild(arrow);
+        root.appendChild(pill);
         document.documentElement.appendChild(root);
       }
       root.style.opacity = '1';
@@ -267,7 +295,7 @@ class CDPClient {
 
   async moveAndClick(x, y, statusText) {
     await this.injectCursor(statusText, x, y);
-    await sleep(460);
+    await sleep(560);
     await this.evalJS(`(() => {
       const r = document.createElement('div');
       r.className = '__piniance_ripple__';
@@ -277,8 +305,9 @@ class CDPClient {
       setTimeout(() => r.remove(), 600);
     })()`);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await sleep(60);
     await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-    await sleep(70);
+    await sleep(80);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
   }
 
@@ -317,30 +346,32 @@ async function waitForPoint(cdp, finderFnSrc, timeoutMs = 9000) {
 async function runYTMusicPlay(cdp, query) {
   const url = `https://music.youtube.com/search?q=${encodeURIComponent(query)}`;
   await cdp.navigate(url);
-  await cdp.injectCursor(`PiNiance · Mencari "${query}" di YT Music...`, 260, 140);
+  await cdp.injectCursor(`PiNiance · Mencari "${query}" di YT Music...`, 200, 120);
+  await sleep(180);
 
   const pt = await waitForPoint(
     cdp,
     `() => {
       const selectors = [
+        'ytmusic-card-shelf-renderer button[aria-label="Play"]',
+        'ytmusic-card-shelf-renderer button[aria-label="Putar"]',
         'ytmusic-card-shelf-renderer ytmusic-play-button-renderer',
-        'ytmusic-card-shelf-renderer .play-button',
         'ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer ytmusic-play-button-renderer',
         'ytmusic-responsive-list-item-renderer ytmusic-play-button-renderer',
-        'ytmusic-responsive-list-item-renderer .left-items'
+        'ytmusic-responsive-list-item-renderer a.yt-simple-endpoint[href*="watch"]'
       ];
       for (const sel of selectors) {
         const el = document.querySelector(sel);
         if (!el) continue;
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
         const r = el.getBoundingClientRect();
-        if (r.width > 8 && r.height > 8) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          const r2 = el.getBoundingClientRect();
-          const row = el.closest('ytmusic-responsive-list-item-renderer, ytmusic-card-shelf-renderer');
-          const titleEl = row ? row.querySelector('a.yt-simple-endpoint, .title') : null;
+        if (r.width > 8 && r.height > 8 && r.top >= 0 && r.left >= 0) {
+          const row = el.closest('ytmusic-card-shelf-renderer, ytmusic-responsive-list-item-renderer');
+          const titleEl = row ? row.querySelector('.title a, a.yt-simple-endpoint, .title') : null;
           return {
-            x: r2.left + r2.width / 2,
-            y: r2.top + r2.height / 2,
+            x: r.left + r.width / 2,
+            y: r.top + r.height / 2,
+            selector: sel,
             title: titleEl ? titleEl.textContent.trim() : ''
           };
         }
@@ -355,14 +386,33 @@ async function runYTMusicPlay(cdp, query) {
     return {
       ok: false,
       action: 'yt_music_play',
-      message: `Halaman YT Music sudah dibuka untuk "${query}", tapi tombol Play belum muncul (cek apakah perlu login YT Music sekali).`,
+      message: `Halaman YT Music sudah dibuka untuk "${query}", tapi tombol Play belum muncul.`,
     };
   }
 
   const label = pt.title || query;
   await cdp.moveAndClick(pt.x, pt.y, `PiNiance · Memutar "${label}"...`);
-  await sleep(600);
-  await cdp.fadeCursor(`PiNiance · Memutar "${label}"`, 2500);
+  await sleep(1100);
+
+  // Verify playback actually started; if still paused, trigger direct DOM click fallback
+  const playing = await cdp
+    .evalJS(`(() => {
+      const v = document.querySelector('video');
+      return Boolean(v && !v.paused && v.readyState >= 1);
+    })()`)
+    .catch(() => false);
+
+  if (!playing && pt.selector) {
+    await cdp
+      .evalJS(`(() => {
+        const el = document.querySelector(${JSON.stringify(pt.selector)});
+        if (el) el.click();
+      })()`)
+      .catch(() => undefined);
+    await sleep(900);
+  }
+
+  await cdp.fadeCursor(`PiNiance · Memutar "${label}" ✨`, 2600);
   return {
     ok: true,
     action: 'yt_music_play',
@@ -374,19 +424,28 @@ async function runYTMusicPlay(cdp, query) {
 async function runYTMusicQueue(cdp, query) {
   const url = `https://music.youtube.com/search?q=${encodeURIComponent(query)}`;
   await cdp.navigate(url);
-  await cdp.injectCursor(`PiNiance · Mencari "${query}" untuk antrean...`, 260, 140);
+  await cdp.injectCursor(`PiNiance · Mencari "${query}" untuk antrean...`, 200, 120);
+  await sleep(180);
 
   const menuBtn = await waitForPoint(
     cdp,
     `() => {
-      const rows = Array.from(document.querySelectorAll('ytmusic-responsive-list-item-renderer, ytmusic-card-shelf-renderer'));
-      for (const row of rows) {
-        const btn = row.querySelector('ytmusic-menu-renderer button, ytmusic-menu-renderer tp-yt-paper-icon-button, button[aria-label*="Action"], button[aria-label*="Menu"], button[aria-label*="Tindakan"]');
+      const selectors = [
+        'ytmusic-card-shelf-renderer button[aria-label="Action menu"]',
+        'ytmusic-card-shelf-renderer button[aria-label*="Menu"]',
+        'ytmusic-card-shelf-renderer button[aria-label*="Tindakan"]',
+        'ytmusic-card-shelf-renderer ytmusic-menu-renderer button',
+        'ytmusic-responsive-list-item-renderer ytmusic-menu-renderer button',
+        'ytmusic-responsive-list-item-renderer button[aria-label*="Action"]'
+      ];
+      for (const sel of selectors) {
+        const btn = document.querySelector(sel);
         if (!btn) continue;
-        btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        btn.scrollIntoView({ behavior: 'instant', block: 'center' });
         const r = btn.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) {
-          const titleEl = row.querySelector('a.yt-simple-endpoint, .title');
+        if (r.width > 4 && r.height > 4 && r.top >= 0 && r.left >= 0) {
+          const row = btn.closest('ytmusic-card-shelf-renderer, ytmusic-responsive-list-item-renderer');
+          const titleEl = row ? row.querySelector('.title a, a.yt-simple-endpoint, .title') : null;
           return { x: r.left + r.width / 2, y: r.top + r.height / 2, title: titleEl ? titleEl.textContent.trim() : '' };
         }
       }
@@ -406,7 +465,7 @@ async function runYTMusicQueue(cdp, query) {
 
   const label = menuBtn.title || query;
   await cdp.moveAndClick(menuBtn.x, menuBtn.y, `PiNiance · Membuka menu "${label}"...`);
-  await sleep(500);
+  await sleep(550);
 
   const queueItem = await waitForPoint(
     cdp,
@@ -418,7 +477,7 @@ async function runYTMusicQueue(cdp, query) {
           const txt = (el.textContent || '').toLowerCase();
           if (txt.includes(kw)) {
             const r = el.getBoundingClientRect();
-            if (r.width > 10 && r.height > 10) {
+            if (r.width > 10 && r.height > 10 && r.top >= 0) {
               return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: el.textContent.trim() };
             }
           }
@@ -439,8 +498,8 @@ async function runYTMusicQueue(cdp, query) {
   }
 
   await cdp.moveAndClick(queueItem.x, queueItem.y, `PiNiance · Antriin "${label}"...`);
-  await sleep(400);
-  await cdp.fadeCursor(`PiNiance · "${label}" masuk antrean!`, 2500);
+  await sleep(450);
+  await cdp.fadeCursor(`PiNiance · "${label}" masuk antrean! ✨`, 2500);
   return {
     ok: true,
     action: 'yt_music_queue',
@@ -452,16 +511,17 @@ async function runYTMusicQueue(cdp, query) {
 async function runYouTubePlay(cdp, query) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   await cdp.navigate(url);
-  await cdp.injectCursor(`PiNiance · Mencari "${query}" di YouTube...`, 260, 140);
+  await cdp.injectCursor(`PiNiance · Mencari "${query}" di YouTube...`, 200, 120);
+  await sleep(180);
 
   const pt = await waitForPoint(
     cdp,
     `() => {
       const el = document.querySelector('ytd-video-renderer a#video-title');
       if (!el) return null;
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.scrollIntoView({ behavior: 'instant', block: 'center' });
       const r = el.getBoundingClientRect();
-      if (r.width < 10 || r.height < 10) return null;
+      if (r.width < 10 || r.height < 10 || r.top < 0) return null;
       return { x: r.left + Math.min(r.width / 2, 160), y: r.top + r.height / 2, title: (el.textContent || '').trim() };
     }`,
     10000,
@@ -475,7 +535,7 @@ async function runYouTubePlay(cdp, query) {
   const label = pt.title || query;
   await cdp.moveAndClick(pt.x, pt.y, `PiNiance · Membuka "${label.slice(0, 42)}"...`);
   await sleep(600);
-  await cdp.fadeCursor(`PiNiance · Memutar video Bos!`, 2500);
+  await cdp.fadeCursor(`PiNiance · Memutar video Bos! ✨`, 2500);
   return {
     ok: true,
     action: 'youtube_play',
