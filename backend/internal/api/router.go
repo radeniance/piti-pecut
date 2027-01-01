@@ -730,6 +730,7 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 		allowedActions := map[string]bool{
 			"yt_music_play":      true,
 			"yt_music_queue":     true,
+			"yt_music_toggle":    true,
 			"youtube_play":       true,
 			"open_and_highlight": true,
 		}

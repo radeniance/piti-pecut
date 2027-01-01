@@ -1,4 +1,4 @@
-# Product Requirement Document (PRD v5): PiNiance (Pecut Piti)
+# Product Requirement Document (PRD v6): PiNiance (Pecut Piti)
 
 ## 1. Product Overview
 **PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Mobile-First Vite + React PWA (`frontend/`), a native Tauri v2 Windows Desktop Overlay (`desktop/`), and local Google Antigravity (`agy` CLI) delegation. PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy tasks asynchronously via local `agy` CLI with completion reports to Overlay and Telegram.
@@ -18,11 +18,10 @@
    - **Body-as-Hold-to-Talk Stage:** On mobile and desktop, **pressing & holding PiNiance's `RadenianceRig` body** acts directly as the tactile Hold-to-Talk control (soft squish-bounce, Sakura Pink `#EE6B98` -> Sky Cyan `#3EB4D4` breathing aura, Web Audio ping feedback, plus `Space` hold and 1-click **Hands-Free Live** toggle).
    - **Audio Notification Chimes:** Synthesized Web Audio notification chimes + floating top toast banners whenever an escalation alert or Antigravity completion report arrives over WebSocket.
    - **Voice & Persona Studio (in Settings):** Live dropdown to switch male studio voices (`Puck`, `Zubenelgenubi`, `Fenrir`, `Charon`, `Orus`) and customize the Jarvis-satire persona prompt without editing code.
-3. **PiNiance Desktop Overlay (`desktop/` - Tauri v2, Rust + WebView2, Windows):**
-   - Hidden-by-default (`visible: false`) click-through transparent companion (~40-80 MB RAM) with embedded `dist` assets (`custom-protocol`).
-   - Subtle click-through Sakura Pink -> Sky Cyan edge aura active ONLY while `LISTENING` or `SPEAKING`, plus Snap-to-Corner (`Alt+Click`) `RadenianceRig` card that auto-hides after idle.
-   - Global **Hold-to-Talk** (`Ctrl+Shift+Space`) + System Tray controls.
-   - **Native Instant Laptop Control Toolkit (Rust):** Executes safe local commands (`open_app`, `open_url`, `media_control`) in `<1s`, gates power commands (`lock`/`sleep`) behind explicit confirmation, and bridges complex tasks asynchronously to local **`agy` CLI (`agy.exe --print`)** with completion callbacks back to Overlay + Backend/Telegram.
+3. **PiNiance Desktop (`desktop/` - Tauri v2 Dual-Window, Rust + WebView2, Windows):**
+   - **Window 1 (`overlay` — 100% Pure Click-Through HUD):** Permanently click-through transparent companion (`set_ignore_cursor_events(true)` always — never traps clicks, Interactive Overlay removed from Tray), displaying sharp Technical Monolith HUD card + `RadenianceRig` bust in chosen corner + subtle Sakura Pink -> Sky Cyan edge aura active ONLY while listening/speaking.
+   - **Window 2 (`control` — Native Desktop Control Center):** Standard resizable Windows utility window (Minimize/Maximize/Close-to-Tray) for real-time customization: live Hold-to-Talk hotkey switcher (default `Ctrl+Shift+Space`, switchable to `Right Alt`, `Ctrl+Alt+Space`, `F9`), visual 4-corner HUD picker, Auto-Hide/Aura/Chime controls, Voice & Persona studio, API Secret config, diagnostics, and live event stream.
+   - **Native Instant Laptop Control Toolkit (Rust):** Executes safe local commands (`open_app`, `close_app`, `get_active_window`, `open_url`, `browser_pilot`, `media_control`) in `<1s`, gates power commands (`lock`/`sleep`) behind explicit confirmation, and bridges complex tasks asynchronously to local **`agy` CLI (`agy.exe --print --mode auto`)** with spoken DataChannel feedback + Telegram reports.
 
 ---
 
@@ -76,7 +75,9 @@
   - Native `google_search` grounding in `gemini-live-1`, `close_app`, `get_active_window`, `confirm_pending_action`, and `browser_pilot` (CDP Chrome Pilot with Sakura Pink cursor + mini PiNiance head for YouTube Music / YouTube).
   - Right-Alt (`VK_RMENU`) Hold-to-Talk, remote overlay auto-hide fix, spoken Antigravity result injection over WebRTC DataChannel, and `agy --mode auto --add-dir`.
   - Live Token & Free-Tier Quota meter (`interaction.status_update.usage` + daily RPD counter) with "Whop whop!" low-quota alert + Cloudflare Named Tunnel (`piniance.den.my.id`) support in launcher.
-- **Phase 2G (Next — UI/UX Overhaul):** Distinct Desktop Dashboard vs Mobile PWA layout + redesigned Desktop Overlay card UX.
+- **Phase 2G (Complete — Dual-Window Desktop Control Center + Responsive Web/Mobile Overhaul):**
+  - Dual-window Tauri v2 (`control` Technical Monolith native Control Center with Minimize/Maximize/Close-to-Tray + permanent pure click-through `overlay` HUD), cleaned-up 4-item Tray menu, live configurable PTT hotkey engine (default `Ctrl+Shift+Space`, switchable to `Right Alt` / `Ctrl+Alt+Space` / `F9`).
+  - Distinct Desktop 2-Column Command Deck vs Mobile One-Handed Bottom-Nav PWA (`frontend/`) + `yt_music_toggle` in `browser-pilot.mjs` to prevent global media key collisions across Virtual Desktops.
 - **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
 - **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
 - **Phase 5 (Future / Vision Automation):** SkyDive-style Computer Use vision-click loop + pink visual PiNiance cursor for native desktop GUI control.

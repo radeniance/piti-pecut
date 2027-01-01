@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "PiNiance Overlay",
-  "version": "0.2.0",
+  "productName": "PiNiance Desktop",
+  "version": "0.3.0",
   "identifier": "id.my.den.piniance.overlay",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,6 +15,7 @@
       {
         "label": "overlay",
         "title": "PiNiance Overlay",
+        "url": "index.html",
         "visible": false,
         "focus": false,
         "fullscreen": false,
@@ -27,6 +28,23 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false
+      },
+      {
+        "label": "control",
+        "title": "PiNiance Desktop — Control Center",
+        "url": "index.html?window=control",
+        "visible": true,
+        "focus": true,
+        "center": true,
+        "width": 1060,
+        "height": 680,
+        "minWidth": 820,
+        "minHeight": 540,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false,
+        "skipTaskbar": false
       }
     ],
     "security": {

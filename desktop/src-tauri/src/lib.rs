@@ -2,13 +2,49 @@ use serde::Serialize;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+const PTT_CTRL_SHIFT_SPACE: u8 = 0;
+const PTT_RIGHT_ALT: u8 = 1;
+const PTT_CTRL_ALT_SPACE: u8 = 2;
+const PTT_F9: u8 = 3;
+
+static ACTIVE_PTT_MODE: AtomicU8 = AtomicU8::new(PTT_CTRL_SHIFT_SPACE);
+
+/// Maps preset identifier string to (mode_id, human_label).
+pub fn parse_ptt_preset(preset: &str) -> Option<(u8, &'static str)> {
+    match preset.trim().to_lowercase().as_str() {
+        "ctrl_shift_space" | "ctrl+shift+space" => Some((PTT_CTRL_SHIFT_SPACE, "Ctrl+Shift+Space")),
+        "right_alt" | "alt_right" | "alt kanan" => Some((PTT_RIGHT_ALT, "Right Alt")),
+        "ctrl_alt_space" | "ctrl+alt+space" => Some((PTT_CTRL_ALT_SPACE, "Ctrl+Alt+Space")),
+        "f9" => Some((PTT_F9, "F9")),
+        _ => None,
+    }
+}
+
+pub fn ptt_preset_key(mode: u8) -> &'static str {
+    match mode {
+        PTT_RIGHT_ALT => "right_alt",
+        PTT_CTRL_ALT_SPACE => "ctrl_alt_space",
+        PTT_F9 => "f9",
+        _ => "ctrl_shift_space",
+    }
+}
+
+pub fn ptt_preset_label(mode: u8) -> &'static str {
+    match mode {
+        PTT_RIGHT_ALT => "Right Alt",
+        PTT_CTRL_ALT_SPACE => "Ctrl+Alt+Space",
+        PTT_F9 => "F9",
+        _ => "Ctrl+Shift+Space",
+    }
+}
 
 #[cfg(target_os = "windows")]
 #[link(name = "user32")]
@@ -191,17 +227,124 @@ fn fit_overlay_to_monitor(win: &WebviewWindow) {
     }
 }
 
-fn show_overlay_window(win: &WebviewWindow, click_through: bool) {
+fn show_overlay_window(win: &WebviewWindow, _click_through: bool) {
     fit_overlay_to_monitor(win);
-    let _ = win.set_ignore_cursor_events(click_through);
-    let _ = win.set_focusable(!click_through);
+    // Overlay window is ALWAYS strictly click-through so it never traps desktop mouse input!
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_focusable(false);
     let _ = win.show();
-    let _ = win.set_ignore_cursor_events(click_through);
+    let _ = win.set_ignore_cursor_events(true);
 }
 
 fn hide_overlay_window(win: &WebviewWindow) {
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.hide();
+}
+
+fn reveal_control_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("control") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn set_ptt_hotkey(app: AppHandle, preset: String) -> Result<String, String> {
+    let (mode, label) = parse_ptt_preset(&preset)
+        .ok_or_else(|| format!("unsupported hotkey preset: {preset}"))?;
+    ACTIVE_PTT_MODE.store(mode, Ordering::Relaxed);
+    let _ = app.emit(
+        "piniance-config-updated",
+        serde_json::json!({
+            "ptt_hotkey": ptt_preset_key(mode),
+            "ptt_label": label
+        }),
+    );
+    Ok(label.to_string())
+}
+
+#[tauri::command]
+fn get_desktop_diagnostics() -> serde_json::Value {
+    let agy = resolve_agy_binary();
+    let workspace = resolve_workspace_dir();
+    let pilot_script = workspace.join("scripts").join("browser-pilot.mjs");
+    let mode = ACTIVE_PTT_MODE.load(Ordering::Relaxed);
+    serde_json::json!({
+        "agy_found": agy.is_some(),
+        "agy_path": agy.map(|p| p.display().to_string()),
+        "pilot_found": pilot_script.is_file(),
+        "workspace_dir": workspace.display().to_string(),
+        "ptt_hotkey": ptt_preset_key(mode),
+        "ptt_label": ptt_preset_label(mode)
+    })
+}
+
+#[tauri::command]
+fn open_control_center(app: AppHandle) -> Result<(), String> {
+    reveal_control_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_control_center(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("control") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn emit_desktop_sync(app: AppHandle, event: String, payload: serde_json::Value) -> Result<(), String> {
+    app.emit(&event, payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_brain_state(brain_url: String, api_secret: String) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/state", brain_url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&endpoint)
+        .header("X-PiNiance-Secret", api_secret)
+        .send()
+        .await
+        .map_err(|e| format!("brain state request failed: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = body.get("error").and_then(|v| v.as_str()).unwrap_or("brain error");
+        return Err(format!("HTTP {status}: {msg}"));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn save_brain_persona(
+    brain_url: String,
+    api_secret: String,
+    voice_name: String,
+    persona_prompt: String,
+) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/persona", brain_url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("X-PiNiance-Secret", api_secret)
+        .json(&serde_json::json!({
+            "voice_name": voice_name,
+            "persona_prompt": persona_prompt
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("save persona failed: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = body.get("error").and_then(|v| v.as_str()).unwrap_or("persona save error");
+        return Err(format!("HTTP {status}: {msg}"));
+    }
+    Ok(body)
 }
 
 #[tauri::command]
@@ -415,6 +558,7 @@ async fn browser_pilot(
     let allowed = [
         "yt_music_play",
         "yt_music_queue",
+        "yt_music_toggle",
         "youtube_play",
         "open_and_highlight",
     ];
@@ -428,6 +572,8 @@ async fn browser_pilot(
             return Err("URL rejected: domain is not in PiNiance's safe allowlist".into());
         }
         target_url
+    } else if clean_action == "yt_music_toggle" {
+        String::new()
     } else {
         let q = query.unwrap_or_default().trim().to_string();
         if q.is_empty() {
@@ -784,43 +930,49 @@ async fn dispatch_antigravity(
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    let state = match event.state() {
-                        ShortcutState::Pressed => {
-                            if let Some(win) = app.get_webview_window("overlay") {
-                                show_overlay_window(&win, true);
-                            }
-                            "pressed"
-                        }
-                        ShortcutState::Released => "released",
-                    };
-                    let _ = app.emit(
-                        "piniance-hotkey",
-                        serde_json::json!({ "state": state }),
-                    );
-                })
-                .build(),
-        )
+        .on_window_event(|win, event| {
+            // Clicking X on the Control Center window hides it smoothly to System Tray instead of quitting!
+            if win.label() == "control" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = win.hide();
+                }
+            }
+        })
         .setup(|app| {
             if let Some(win) = app.get_webview_window("overlay") {
                 fit_overlay_to_monitor(&win);
                 hide_overlay_window(&win);
             }
 
-            let ptt_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-            let _ = app.global_shortcut().register(ptt_shortcut);
-
-            // Primary Hold-to-Talk: Right Alt (VK_RMENU = 0xA5) lightweight background monitor on Windows.
+            // Unified real-time Hold-to-Talk key-state monitor (default: Ctrl+Shift+Space, hot-swappable from Control Center).
             #[cfg(target_os = "windows")]
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    const VK_CONTROL: i32 = 0x11;
+                    const VK_SHIFT: i32 = 0x10;
+                    const VK_MENU: i32 = 0x12;
                     const VK_RMENU: i32 = 0xA5;
+                    const VK_SPACE: i32 = 0x20;
+                    const VK_F9: i32 = 0x78;
+
+                    let key_down = |vk: i32| -> bool {
+                        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+                    };
+
                     let mut was_down = false;
                     loop {
-                        let is_down = unsafe { (GetAsyncKeyState(VK_RMENU) as u16 & 0x8000) != 0 };
+                        let mode = ACTIVE_PTT_MODE.load(Ordering::Relaxed);
+                        let is_down = match mode {
+                            PTT_RIGHT_ALT => key_down(VK_RMENU),
+                            PTT_CTRL_ALT_SPACE => {
+                                key_down(VK_CONTROL) && key_down(VK_MENU) && key_down(VK_SPACE)
+                            }
+                            PTT_F9 => key_down(VK_F9),
+                            _ => key_down(VK_CONTROL) && key_down(VK_SHIFT) && key_down(VK_SPACE),
+                        };
+
                         if is_down && !was_down {
                             was_down = true;
                             if let Some(win) = handle.get_webview_window("overlay") {
@@ -828,13 +980,21 @@ pub fn run() {
                             }
                             let _ = handle.emit(
                                 "piniance-hotkey",
-                                serde_json::json!({ "state": "pressed", "key": "right_alt" }),
+                                serde_json::json!({
+                                    "state": "pressed",
+                                    "key": ptt_preset_key(mode),
+                                    "label": ptt_preset_label(mode)
+                                }),
                             );
                         } else if !is_down && was_down {
                             was_down = false;
                             let _ = handle.emit(
                                 "piniance-hotkey",
-                                serde_json::json!({ "state": "released", "key": "right_alt" }),
+                                serde_json::json!({
+                                    "state": "released",
+                                    "key": ptt_preset_key(mode),
+                                    "label": ptt_preset_label(mode)
+                                }),
                             );
                         }
                         std::thread::sleep(Duration::from_millis(15));
@@ -842,22 +1002,13 @@ pub fn run() {
                 });
             }
 
-            let preview_overlay = MenuItem::with_id(app, "preview_overlay", "Show Overlay (Click-Through)", true, None::<&str>)?;
-            let toggle_interactive = MenuItem::with_id(app, "toggle_interactive", "Show Overlay (Interactive)", true, None::<&str>)?;
-            let hide_item = MenuItem::with_id(app, "hide_overlay", "Hide Overlay", true, None::<&str>)?;
+            let open_control = MenuItem::with_id(app, "open_control", "Open PiNiance Control Center", true, None::<&str>)?;
             let toggle_mode = MenuItem::with_id(app, "toggle_mode", "Switch Hold-to-Talk / Hands-Free", true, None::<&str>)?;
-            let open_dashboard = MenuItem::with_id(app, "open_dashboard", "Open PiNiance PWA Dashboard", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit PiNiance Overlay", true, None::<&str>)?;
+            let open_dashboard = MenuItem::with_id(app, "open_dashboard", "Open Web Dashboard (localhost:8090)", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit PiNiance", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[
-                    &preview_overlay,
-                    &toggle_interactive,
-                    &hide_item,
-                    &toggle_mode,
-                    &open_dashboard,
-                    &quit,
-                ],
+                &[&open_control, &toggle_mode, &open_dashboard, &quit],
             )?;
 
             let mut tray_builder = TrayIconBuilder::new().menu(&menu);
@@ -865,25 +1016,18 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        reveal_control_window(tray.app_handle());
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "preview_overlay" => {
-                        if let Some(win) = app.get_webview_window("overlay") {
-                            show_overlay_window(&win, true);
-                        }
-                        let _ = app.emit("piniance-tray", serde_json::json!({ "action": "preview_overlay" }));
-                    }
-                    "toggle_interactive" => {
-                        if let Some(win) = app.get_webview_window("overlay") {
-                            show_overlay_window(&win, false);
-                        }
-                        let _ = app.emit("piniance-tray", serde_json::json!({ "action": "toggle_interactive" }));
-                    }
-                    "hide_overlay" => {
-                        if let Some(win) = app.get_webview_window("overlay") {
-                            hide_overlay_window(&win);
-                        }
-                        let _ = app.emit("piniance-tray", serde_json::json!({ "action": "hide_overlay" }));
-                    }
+                    "open_control" => reveal_control_window(app),
                     "toggle_mode" => {
                         let _ = app.emit("piniance-tray", serde_json::json!({ "action": "toggle_mode" }));
                     }
@@ -904,6 +1048,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_config,
+            get_desktop_diagnostics,
+            set_ptt_hotkey,
+            open_control_center,
+            hide_control_center,
+            emit_desktop_sync,
+            fetch_brain_state,
+            save_brain_persona,
             create_live_session,
             exchange_webrtc_sdp,
             call_brain_tool,
@@ -921,7 +1072,7 @@ pub fn run() {
             dispatch_antigravity
         ])
         .run(tauri::generate_context!())
-        .expect("error while running PiNiance Tauri overlay");
+        .expect("error while running PiNiance Tauri desktop");
 }
 
 #[cfg(test)]
@@ -973,5 +1124,14 @@ mod tests {
         assert_eq!(short, "Halo Bos");
         let long = summarize_output("🚀✅🔥🎉🌟", 3);
         assert_eq!(long, "🚀✅🔥...");
+    }
+
+    #[test]
+    fn test_ptt_preset_parser() {
+        assert_eq!(parse_ptt_preset("ctrl_shift_space"), Some((PTT_CTRL_SHIFT_SPACE, "Ctrl+Shift+Space")));
+        assert_eq!(parse_ptt_preset("right_alt"), Some((PTT_RIGHT_ALT, "Right Alt")));
+        assert_eq!(parse_ptt_preset("ctrl_alt_space"), Some((PTT_CTRL_ALT_SPACE, "Ctrl+Alt+Space")));
+        assert_eq!(parse_ptt_preset("f9"), Some((PTT_F9, "F9")));
+        assert_eq!(parse_ptt_preset("invalid_key"), None);
     }
 }

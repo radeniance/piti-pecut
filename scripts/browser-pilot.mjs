@@ -10,6 +10,7 @@
  * Actions:
  *   yt_music_play      <song query>
  *   yt_music_queue     <song query>
+ *   yt_music_toggle
  *   youtube_play       <video/channel query>
  *   open_and_highlight <https url>
  *   smoke_test
@@ -508,6 +509,55 @@ async function runYTMusicQueue(cdp, query) {
   };
 }
 
+async function runYTMusicToggle(cdp) {
+  await cdp.send('Page.bringToFront');
+  await sleep(180);
+  await cdp.injectCursor('PiNiance · Play/Pause YT Music...', 220, 140);
+  await sleep(160);
+
+  const btn = await waitForPoint(
+    cdp,
+    `() => {
+      const el = document.querySelector('ytmusic-player-bar #play-pause-button');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }`,
+    4000,
+  );
+
+  if (btn) {
+    await cdp.moveAndClick(btn.x, btn.y, 'PiNiance · Klik Play/Pause YT Music...');
+    await sleep(450);
+  } else {
+    await cdp.evalJS(`(() => {
+      const v = document.querySelector('video');
+      if (v) { if (v.paused) v.play(); else v.pause(); }
+    })()`).catch(() => undefined);
+    await sleep(300);
+  }
+
+  const state = await cdp
+    .evalJS(`(() => {
+      const v = document.querySelector('video');
+      const title = document.querySelector('ytmusic-player-bar .title')?.textContent?.trim() || '';
+      return { paused: v ? v.paused : true, title };
+    })()`)
+    .catch(() => ({ paused: false, title: '' }));
+
+  const label = state.title || 'YouTube Music';
+  const statusText = state.paused ? `Paused: ${label}` : `Memutar: ${label}`;
+  await cdp.fadeCursor(`PiNiance · ${statusText}`, 2200);
+  return {
+    ok: true,
+    action: 'yt_music_toggle',
+    paused: state.paused,
+    title: label,
+    message: state.paused ? `YouTube Music (${label}) sudah di-pause, Bos.` : `YouTube Music (${label}) lanjut diputar, Bos!`,
+  };
+}
+
 async function runYouTubePlay(cdp, query) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   await cdp.navigate(url);
@@ -579,6 +629,8 @@ async function main() {
       result = await runYTMusicPlay(cdp, arg);
     } else if (action === 'yt_music_queue') {
       result = await runYTMusicQueue(cdp, arg);
+    } else if (action === 'yt_music_toggle') {
+      result = await runYTMusicToggle(cdp);
     } else if (action === 'youtube_play') {
       result = await runYouTubePlay(cdp, arg);
     } else if (action === 'open_and_highlight') {

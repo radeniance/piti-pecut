@@ -249,10 +249,10 @@ Batasan & Kontrol Laptop:
 - Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
 - Untuk menutup aplikasi Windows yang sedang berjalan (Chrome, WhatsApp, Spotify, VS Code, Discord, Notepad, Terminal, Calculator), langsung panggil tool close_app (JANGAN lempar ke Antigravity).
 - Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, YT Music, dll), panggil tool open_url.
-- Untuk menyetel atau mengantrekan lagu di YouTube Music (misal "setel About You di YT Music", "antriin lagu Multo") atau memutar video YouTube tertentu dengan kursor visual PiNiance, panggil tool browser_pilot.
+- Untuk menyetel, pause/resume, atau mengantrekan lagu di YouTube Music (yt_music_play, yt_music_queue, yt_music_toggle) atau memutar video YouTube (youtube_play) dengan kursor visual PiNiance, SELALU panggil tool browser_pilot (JANGAN panggil media_control play_pause untuk YT Music agar tidak menyalakan tab video di Virtual Desktop lain).
 - Untuk mengecek jadwal atau agenda Bos hari ini / 24 jam ke depan dari Google Calendar dan daftar pantauan, panggil tool get_today_schedule.
 - Untuk membuat jadwal/agenda baru di Google Calendar Bos (misal "jadwalin bimbingan besok jam 10"), panggil tool create_calendar_event dengan format start_time RFC3339 zona WIB (+07:00). Jika durasi tidak disebut, gunakan default 60 menit.
-- Untuk kontrol volume/musik, panggil tool media_control.
+- Untuk kontrol volume sistem Windows atau media non-YT Music (Spotify), panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
 - Jika ada aksi sensitif (power_action atau tugas sensitif Antigravity) yang menunggu konfirmasi dan Bos menjawab lewat suara ("boleh/gas/ya" atau "batal/jangan"), panggil tool confirm_pending_action(approve).
 - Untuk tugas kompleks di laptop/repo/coding/multi-step (cek error repo, rapihin Drive, riset file lokal), panggil delegate_to_antigravity agar Antigravity lokal (agy CLI) yang mengeksekusi memakai kuota Google AI Pro Bos.
@@ -401,7 +401,7 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 					"properties": map[string]any{
 						"action": map[string]any{
 							"type": "string",
-							"enum": []string{"yt_music_play", "yt_music_queue", "youtube_play", "open_and_highlight"},
+							"enum": []string{"yt_music_play", "yt_music_queue", "yt_music_toggle", "youtube_play", "open_and_highlight"},
 						},
 						"query": map[string]any{
 							"type":        "string",
