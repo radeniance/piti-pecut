@@ -21,6 +21,9 @@ interface Diagnostics {
   agy_found: boolean;
   agy_path?: string | null;
   pilot_found: boolean;
+  uia_found?: boolean;
+  skydive_enabled?: boolean;
+  skydive_running?: boolean;
   workspace_dir: string;
   ptt_hotkey: HotkeyPreset;
   ptt_label: string;
@@ -33,7 +36,7 @@ interface LiveLogEntry {
 }
 
 interface PendingConfirmEvent {
-  kind: 'antigravity' | 'power';
+  kind: 'antigravity' | 'power' | 'skydive';
   label: string;
   payload: string;
 }
@@ -103,6 +106,12 @@ export function ControlCenterApp() {
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmEvent | null>(null);
+  const [skydiveEnabled, setSkydiveEnabled] = useState(true);
+  const [skydiveRunning, setSkydiveRunning] = useState(false);
+  const [skydiveMaxSteps, setSkydiveMaxSteps] = useState(10);
+  const [skydiveGoal, setSkydiveGoal] = useState('');
+  const [skydiveHideControl, setSkydiveHideControl] = useState(true);
+  const [skydiveStatusMsg, setSkydiveStatusMsg] = useState('Standby · Hybrid UIA + Vision (Esc×2 = Kill Switch)');
   const [logs, setLogs] = useState<LiveLogEntry[]>([
     { time: nowHHMMSS(), tag: 'SYSTEM', detail: 'PiNiance Desktop Control Center aktif.' },
   ]);
@@ -182,7 +191,11 @@ export function ControlCenterApp() {
         setHotkeyLabel(lbl);
 
         const d = await invoke<Diagnostics>('get_desktop_diagnostics').catch(() => null);
-        if (d) setDiag(d);
+        if (d) {
+          setDiag(d);
+          if (typeof d.skydive_enabled === 'boolean') setSkydiveEnabled(d.skydive_enabled);
+          if (typeof d.skydive_running === 'boolean') setSkydiveRunning(d.skydive_running);
+        }
       }
       await refreshBrain(resolvedUrl, resolvedSecret);
     };
@@ -192,11 +205,13 @@ export function ControlCenterApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Live event bridge from pure click-through Overlay window
+  // Live event bridge from pure click-through Overlay & Rust SkyDive engine
   useEffect(() => {
     if (!isTauri()) return;
     let unLog: (() => void) | undefined;
     let unConfirm: (() => void) | undefined;
+    let unSkyStatus: (() => void) | undefined;
+    let unSkyResult: (() => void) | undefined;
 
     void listen<{ tag: string; detail: string }>('piniance-overlay-log', (ev) => {
       pushLog(ev.payload.tag || 'OVERLAY', ev.payload.detail || '');
@@ -214,9 +229,31 @@ export function ControlCenterApp() {
       unConfirm = fn;
     });
 
+    void listen<{ running?: boolean; state?: string; step?: number; max_steps?: number; message?: string; summary?: string }>(
+      'piniance-skydive-status',
+      (ev) => {
+        const p = ev.payload || {};
+        if (typeof p.running === 'boolean') setSkydiveRunning(p.running);
+        const txt = p.message || p.summary || '';
+        if (txt) setSkydiveStatusMsg(txt);
+      },
+    ).then((fn) => {
+      unSkyStatus = fn;
+    });
+
+    void listen<{ ok: boolean; goal: string; steps: number; summary: string }>('piniance-skydive-result', (ev) => {
+      setSkydiveRunning(false);
+      setSkydiveStatusMsg(ev.payload.summary || (ev.payload.ok ? 'Selesai' : 'Dihentikan'));
+      pushLog(ev.payload.ok ? 'SKYDIVE_OK' : 'SKYDIVE_STOP', `${ev.payload.goal}: ${ev.payload.summary}`);
+    }).then((fn) => {
+      unSkyResult = fn;
+    });
+
     return () => {
       unLog?.();
       unConfirm?.();
+      unSkyStatus?.();
+      unSkyResult?.();
     };
   }, [pushLog]);
 
@@ -348,11 +385,54 @@ export function ControlCenterApp() {
     const req = pendingConfirm;
     setPendingConfirm(null);
     if (!req || !isTauri()) return;
-    await invoke('emit_desktop_sync', {
-      event: 'piniance-confirm-decision',
-      payload: { approve, kind: req.kind, payload: req.payload },
-    }).catch(() => undefined);
+    if (req.kind === 'skydive') {
+      await invoke('skydive_resolve_confirm', { approve }).catch(() => undefined);
+    } else {
+      await invoke('emit_desktop_sync', {
+        event: 'piniance-confirm-decision',
+        payload: { approve, kind: req.kind, payload: req.payload },
+      }).catch(() => undefined);
+    }
     pushLog('CONFIRM', `${approve ? 'Disetujui' : 'Dibatalkan'}: ${req.payload}`);
+  };
+
+  const handleToggleSkyDive = async (next: boolean) => {
+    setSkydiveEnabled(next);
+    if (isTauri()) {
+      await invoke('skydive_set_enabled', { enabled: next }).catch(() => undefined);
+    }
+    pushLog('SKYDIVE', `Engine ${next ? 'ENABLED' : 'DISABLED'}`);
+  };
+
+  const handleRunSkyDive = async () => {
+    const goal = skydiveGoal.trim();
+    if (!goal || !isTauri()) return;
+    if (skydiveHideControl) {
+      await invoke('hide_control_center').catch(() => undefined);
+      await new Promise((r) => window.setTimeout(r, 350));
+    }
+    try {
+      await invoke('skydive_start', {
+        goal,
+        maxSteps: skydiveMaxSteps,
+        brainUrl: brainUrl.trim(),
+        apiSecret: apiSecret.trim(),
+      });
+      setSkydiveRunning(true);
+      setSkydiveStatusMsg(`Menjalankan: ${goal}`);
+      pushLog('SKYDIVE_RUN', `${goal} (max ${skydiveMaxSteps} steps)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSkydiveStatusMsg(msg);
+      pushLog('SKYDIVE_ERR', msg);
+    }
+  };
+
+  const handleStopSkyDive = async () => {
+    if (!isTauri()) return;
+    await invoke('skydive_stop', { reason: 'SkyDive dihentikan dari tombol STOP Control Center.' }).catch(() => undefined);
+    setSkydiveRunning(false);
+    pushLog('SKYDIVE_KILL', 'Emergency stop dipicu');
   };
 
   return (
@@ -665,6 +745,98 @@ export function ControlCenterApp() {
                 </div>
               </section>
             </div>
+
+            {/* Phase 3A: PiNiance SkyDive Engine Deck */}
+            <section className="border border-white/10 bg-[#12161e] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold uppercase text-[#ee6b98]">
+                    SKYDIVE ENGINE // COMPUTER USE
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 text-[10px] border ${
+                      diag?.uia_found
+                        ? 'border-[#3eb4d4]/40 text-[#3eb4d4] bg-[#3eb4d4]/10'
+                        : 'border-white/15 text-[#94a3b8]'
+                    }`}
+                  >
+                    {diag?.uia_found ? 'UIA + VISION READY' : 'VISION ONLY'}
+                  </span>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={skydiveEnabled}
+                    onChange={(e) => void handleToggleSkyDive(e.target.checked)}
+                    className="accent-[#ee6b98]"
+                  />
+                  <span className={skydiveEnabled ? 'text-[#3fb950]' : 'text-[#94a3b8]'}>
+                    {skydiveEnabled ? 'ARMED' : 'DISABLED'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="border border-white/10 bg-[#090c10] px-3 py-2 font-mono text-[11px] flex items-center justify-between gap-2">
+                <span className="text-[#cbd5e1] truncate">{skydiveStatusMsg}</span>
+                <span className={skydiveRunning ? 'text-[#ee6b98] shrink-0 font-semibold' : 'text-[#64748b] shrink-0'}>
+                  {skydiveRunning ? 'RUNNING' : 'IDLE'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2 text-xs">
+                <input
+                  type="text"
+                  value={skydiveGoal}
+                  onChange={(e) => setSkydiveGoal(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !skydiveRunning) void handleRunSkyDive();
+                  }}
+                  placeholder="Contoh: Klik tombol Export di CapCut atau buka folder Downloads..."
+                  className="flex-1 min-w-[200px] px-2.5 py-1.5 border border-white/15 bg-[#0b0e14] text-white placeholder:text-[#64748b] outline-none focus:border-[#ee6b98]"
+                />
+                <button
+                  type="button"
+                  disabled={!skydiveEnabled || skydiveRunning || !skydiveGoal.trim()}
+                  onClick={() => void handleRunSkyDive()}
+                  className="px-3.5 py-1.5 font-mono bg-[#ee6b98] hover:bg-[#f07da6] text-white font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Run SkyDive
+                </button>
+                <button
+                  type="button"
+                  disabled={!skydiveRunning}
+                  onClick={() => void handleStopSkyDive()}
+                  className="px-3.5 py-1.5 font-mono border border-[#f85149] bg-[#f85149]/15 text-[#f85149] font-semibold cursor-pointer disabled:opacity-35"
+                >
+                  STOP (Esc×2)
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-white/10 text-[11px] text-[#94a3b8]">
+                <div className="flex items-center gap-2">
+                  <span>Max Steps:</span>
+                  <input
+                    type="range"
+                    min={4}
+                    max={15}
+                    value={skydiveMaxSteps}
+                    onChange={(e) => setSkydiveMaxSteps(Number(e.target.value))}
+                    className="w-24 accent-[#3eb4d4]"
+                  />
+                  <span className="font-mono text-white">{skydiveMaxSteps}</span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={skydiveHideControl}
+                    onChange={(e) => setSkydiveHideControl(e.target.checked)}
+                    className="accent-[#3eb4d4]"
+                  />
+                  <span>Auto-hide window saat Run</span>
+                </label>
+                <span className="font-mono text-[#3eb4d4]">Kill Switch: Esc×2 / Gerak Mouse</span>
+              </div>
+            </section>
           </div>
 
           {/* Right 5 Cols: Voice/Persona + Brain Connection + Live Real-Time Stream */}

@@ -1,9 +1,9 @@
-# Product Requirement Document (PRD v6): PiNiance (Pecut Piti)
+# Product Requirement Document (PRD v7): PiNiance (Pecut Piti)
 
 ## 1. Product Overview
-**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Mobile-First Vite + React PWA (`frontend/`), a native Tauri v2 Windows Desktop Overlay (`desktop/`), and local Google Antigravity (`agy` CLI) delegation. PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy tasks asynchronously via local `agy` CLI with completion reports to Overlay and Telegram.
+**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Responsive Vite + React PWA (`frontend/`), a Dual-Window Tauri v2 Windows Desktop Suite (`desktop/`), local Google Antigravity (`agy` CLI) delegation, and a native **PiNiance SkyDive Engine** (on-demand Windows GUI computer-use with hybrid UI Automation + `gemini-helium` Vision + full-desktop Sakura Pink cursor + hard safety rails). PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy coding tasks asynchronously via local `agy` CLI.
 
-*(Parked for later phases: Twilio Voice PSTN + WhatsApp `whatsmeow` -> Phase 3; Wake-on-LAN -> Phase 4; SkyDive / Computer Use vision-click loop + pink visual cursor -> Phase 5.)*
+*(Parked for later phases: Twilio Voice PSTN + WhatsApp `whatsmeow` + 24/7 VPS -> Phase 3B; Wake-on-LAN -> Phase 4.)*
 
 ---
 
@@ -78,6 +78,9 @@
 - **Phase 2G (Complete — Dual-Window Desktop Control Center + Responsive Web/Mobile Overhaul):**
   - Dual-window Tauri v2 (`control` Technical Monolith native Control Center with Minimize/Maximize/Close-to-Tray + permanent pure click-through `overlay` HUD), cleaned-up 4-item Tray menu, live configurable PTT hotkey engine (default `Ctrl+Shift+Space`, switchable to `Right Alt` / `Ctrl+Alt+Space` / `F9`).
   - Distinct Desktop 2-Column Command Deck vs Mobile One-Handed Bottom-Nav PWA (`frontend/`) + `yt_music_toggle` in `browser-pilot.mjs` to prevent global media key collisions across Virtual Desktops.
-- **Phase 3 (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
+- **Phase 3A (Current — PiNiance SkyDive Engine, Reverse-Engineered from Freefall):**
+  - Native on-demand Windows GUI computer-use (`skydive_gui`) keeping `gemini-live-1` 100% audio-only: pure Win32 `BitBlt` capture + persistent warm Windows UI Automation (`scripts/win-uia.ps1`, password-blacklisted) + decoupled Go Brain `gemini-helium` Vision JSON planner (`POST /api/skydive/step`).
+  - Full-desktop Sakura Pink (`#EE6B98`) cursor + mini PiNiance head + click ripple rendered inside the permanent pure click-through `overlay` window across all Windows desktop apps.
+  - Hard safety rails: `Double-Esc` (<1s) kill switch with stuck-modifier release, "Your Input Wins" human mouse preemption (`>40px`), mandatory `ask_confirm` pause/resume gate for destructive/payment/send/password actions, hard step budget (`max 15`, default `10`), and Control Center SkyDive Deck.
+- **Phase 3B (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
 - **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
-- **Phase 5 (Future / Vision Automation):** SkyDive-style Computer Use vision-click loop + pink visual PiNiance cursor for native desktop GUI control.

@@ -254,9 +254,10 @@ Batasan & Kontrol Laptop:
 - Untuk membuat jadwal/agenda baru di Google Calendar Bos (misal "jadwalin bimbingan besok jam 10"), panggil tool create_calendar_event dengan format start_time RFC3339 zona WIB (+07:00). Jika durasi tidak disebut, gunakan default 60 menit.
 - Untuk kontrol volume sistem Windows atau media non-YT Music (Spotify), panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
-- Jika ada aksi sensitif (power_action atau tugas sensitif Antigravity) yang menunggu konfirmasi dan Bos menjawab lewat suara ("boleh/gas/ya" atau "batal/jangan"), panggil tool confirm_pending_action(approve).
+- Jika ada aksi sensitif (power_action, aksi SkyDive berisiko, atau tugas sensitif Antigravity) yang menunggu konfirmasi dan Bos menjawab lewat suara ("boleh/gas/ya" atau "batal/jangan"), panggil tool confirm_pending_action(approve).
+- Untuk tugas klik/ketik/navigasi visual langsung di GUI aplikasi Windows apapun (CapCut, File Explorer, WhatsApp Desktop, Discord, pengaturan Windows, atau klik tombol/form di website non-YouTube) dengan kursor Sakura Pink PiNiance, panggil tool skydive_gui(goal). Ingatkan Bos singkat bahwa dia bisa pencet Esc dua kali atau gerakin mouse kapan aja untuk stop SkyDive.
 - Untuk tugas kompleks di laptop/repo/coding/multi-step (cek error repo, rapihin Drive, riset file lokal), panggil delegate_to_antigravity agar Antigravity lokal (agy CLI) yang mengeksekusi memakai kuota Google AI Pro Bos.
-- Jika menerima pesan sistem [LAPORAN ANTIGRAVITY], sampaikan ringkasannya ke Bos secara natural dan singkat (1-2 kalimat).
+- Jika menerima pesan sistem [LAPORAN ANTIGRAVITY] atau [LAPORAN SKYDIVE], sampaikan ringkasannya ke Bos secara natural dan singkat (1-2 kalimat).
 - KEJUJURAN WAJIB: JANGAN pernah mengarang bahwa tugas sedang diproses di belakang layar jika hasil tool mengembalikan ok=false atau status="desktop_offline". Sampaikan jujur ke Bos bahwa Desktop Overlay (piniance-desktop.exe) belum jalan atau sedang offline.
 - Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
 - Untuk membalas email/pesan, SELALU bacakan drafnya dulu dan tunggu konfirmasi eksplisit Bos sebelum kirim.`
@@ -548,6 +549,25 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 						},
 					},
 					"required": []string{"title", "start_time"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "skydive_gui",
+				"description": "Visually control Windows desktop GUI apps or web pages (CapCut, Explorer, Discord, Chrome tabs, forms, settings) step-by-step using hybrid Windows UI Automation + Vision + Sakura Pink cursor. Use ONLY when instant tools (open_app, close_app, browser_pilot, open_url) are not enough.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"goal": map[string]any{
+							"type":        "string",
+							"description": "Clear visual desktop goal in Indonesian or English (e.g. 'Klik tombol Export di CapCut', 'Buka folder Downloads lalu klik file tugas terakhir').",
+						},
+						"max_steps": map[string]any{
+							"type":        "integer",
+							"description": "Optional step budget (default 10, max 15).",
+						},
+					},
+					"required": []string{"goal"},
 				},
 			},
 			{

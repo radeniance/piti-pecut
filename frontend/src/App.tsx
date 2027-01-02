@@ -120,6 +120,15 @@ export function App() {
               });
               window.clearTimeout(toastTimer);
               toastTimer = window.setTimeout(() => setToast(null), 8000);
+            } else if (msg.type === 'skydive_result' && msg.payload) {
+              playNotificationChime();
+              const ok = Boolean(msg.payload.ok);
+              setToast({
+                title: ok ? 'SkyDive Selesai' : 'SkyDive Berhenti',
+                subtitle: String(msg.payload.summary || msg.payload.goal || ''),
+              });
+              window.clearTimeout(toastTimer);
+              toastTimer = window.setTimeout(() => setToast(null), 8000);
             } else if (msg.type === 'call_escalated') {
               playNotificationChime();
             }

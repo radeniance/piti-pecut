@@ -1,3 +1,5 @@
+mod skydive;
+
 use serde::Serialize;
 use std::env;
 use std::path::PathBuf;
@@ -269,15 +271,66 @@ fn get_desktop_diagnostics() -> serde_json::Value {
     let agy = resolve_agy_binary();
     let workspace = resolve_workspace_dir();
     let pilot_script = workspace.join("scripts").join("browser-pilot.mjs");
+    let uia_script = workspace.join("scripts").join("win-uia.ps1");
     let mode = ACTIVE_PTT_MODE.load(Ordering::Relaxed);
     serde_json::json!({
         "agy_found": agy.is_some(),
         "agy_path": agy.map(|p| p.display().to_string()),
         "pilot_found": pilot_script.is_file(),
+        "uia_found": uia_script.is_file(),
+        "skydive_enabled": skydive::SKYDIVE_ENABLED.load(Ordering::Relaxed),
+        "skydive_running": skydive::SKYDIVE_RUNNING.load(Ordering::Relaxed),
         "workspace_dir": workspace.display().to_string(),
         "ptt_hotkey": ptt_preset_key(mode),
         "ptt_label": ptt_preset_label(mode)
     })
+}
+
+#[tauri::command]
+fn skydive_start(
+    app: AppHandle,
+    goal: String,
+    max_steps: Option<usize>,
+    brain_url: Option<String>,
+    api_secret: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let base = brain_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://localhost:8090".to_string());
+    let secret = api_secret
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "dev-local-secret".to_string());
+    skydive::spawn_skydive_run(
+        app,
+        goal,
+        max_steps.unwrap_or(10),
+        base,
+        secret,
+        resolve_workspace_dir(),
+    )
+}
+
+#[tauri::command]
+fn skydive_stop(app: AppHandle, reason: Option<String>) -> Result<(), String> {
+    skydive::trigger_abort(
+        &app,
+        reason.as_deref().unwrap_or("SkyDive dihentikan dari Control Center."),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn skydive_resolve_confirm(approve: bool) -> bool {
+    skydive::resolve_confirm(approve)
+}
+
+#[tauri::command]
+fn skydive_set_enabled(app: AppHandle, enabled: bool) -> bool {
+    skydive::SKYDIVE_ENABLED.store(enabled, Ordering::SeqCst);
+    if !enabled && skydive::SKYDIVE_RUNNING.load(Ordering::Relaxed) {
+        skydive::trigger_abort(&app, "SkyDive dimatikan dari Control Center.");
+    }
+    enabled
 }
 
 #[tauri::command]
@@ -955,14 +1008,25 @@ pub fn run() {
                     const VK_MENU: i32 = 0x12;
                     const VK_RMENU: i32 = 0xA5;
                     const VK_SPACE: i32 = 0x20;
+                    const VK_ESCAPE: i32 = 0x1B;
                     const VK_F9: i32 = 0x78;
 
                     let key_down = |vk: i32| -> bool {
                         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
                     };
 
+                    let started = std::time::Instant::now();
+                    let mut esc_state = skydive::DoubleEscState::default();
                     let mut was_down = false;
                     loop {
+                        // Hard Kill Switch: Double-Esc within 1000ms immediately halts SkyDive & releases modifiers!
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        if skydive::check_double_esc(key_down(VK_ESCAPE), now_ms, &mut esc_state)
+                            && skydive::SKYDIVE_RUNNING.load(Ordering::Relaxed)
+                        {
+                            skydive::trigger_abort(&handle, "SkyDive dihentikan seketika oleh Bos (Double-Esc)!");
+                        }
+
                         let mode = ACTIVE_PTT_MODE.load(Ordering::Relaxed);
                         let is_down = match mode {
                             PTT_RIGHT_ALT => key_down(VK_RMENU),
@@ -1069,7 +1133,11 @@ pub fn run() {
             open_meeting_url,
             media_control,
             power_action,
-            dispatch_antigravity
+            dispatch_antigravity,
+            skydive_start,
+            skydive_stop,
+            skydive_resolve_confirm,
+            skydive_set_enabled
         ])
         .run(tauri::generate_context!())
         .expect("error while running PiNiance Tauri desktop");

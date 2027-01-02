@@ -110,6 +110,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/live/session", s.requireSecret(http.HandlerFunc(s.handleCreateLiveSession)))
 	mux.Handle("POST /api/live/tool-call", s.requireSecret(http.HandlerFunc(s.handleLiveToolCall)))
 	mux.Handle("POST /api/antigravity/report", s.requireSecret(http.HandlerFunc(s.handleAntigravityReport)))
+	mux.Handle("POST /api/skydive/step", s.requireSecret(http.HandlerFunc(s.handleSkyDiveStep)))
+	mux.Handle("POST /api/skydive/report", s.requireSecret(http.HandlerFunc(s.handleSkyDiveReport)))
 	mux.Handle("POST /api/mobile/announce", s.requireSecret(http.HandlerFunc(s.handleMobileAnnounce)))
 
 	// Serve compiled static PWA directly on Backend port for daily-driver single-process ergonomics.
@@ -997,6 +999,45 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"message":       msg,
 		})
 
+	case "skydive_gui":
+		goal, _ := req.Args["goal"].(string)
+		goal = strings.TrimSpace(goal)
+		if goal == "" {
+			writeError(w, http.StatusBadRequest, "goal is required")
+			return
+		}
+		maxSteps := 10
+		if mFloat, ok := req.Args["max_steps"].(float64); ok && int(mFloat) > 0 {
+			maxSteps = int(mFloat)
+			if maxSteps > 15 {
+				maxSteps = 15
+			}
+		}
+		if !s.hub.HasOnlineAgent() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"status":  "desktop_offline",
+				"goal":    goal,
+				"message": "Desktop Companion (piniance-desktop.exe) belum aktif, SkyDive GUI tidak bisa dijalankan di laptop.",
+			})
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "SKYDIVE_DISPATCHED", map[string]any{
+			"goal":      goal,
+			"max_steps": maxSteps,
+		})
+		s.hub.BroadcastEvent("laptop_skydive_gui", map[string]any{
+			"goal":      goal,
+			"max_steps": maxSteps,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"status":    "started",
+			"goal":      goal,
+			"max_steps": maxSteps,
+			"message":   "SkyDive Engine dimulai di laptop Bos (pencet Esc 2x atau gerakin mouse kapan aja untuk stop).",
+		})
+
 	case "delegate_to_antigravity":
 		task, _ := req.Args["task"].(string)
 		task = strings.TrimSpace(task)
@@ -1092,6 +1133,106 @@ func (s *Server) handleAntigravityReport(w http.ResponseWriter, r *http.Request)
 
 	if s.notifier != nil {
 		msg := fmt.Sprintf("%s Antigravity %s\nTugas: %s\n\nHasil:\n%s", icon, statusLabel, task, summary)
+		go func() {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = s.notifier.SendText(notifyCtx, msg)
+		}()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"logged":   action,
+		"notified": s.notifier != nil,
+	})
+}
+
+// handleSkyDiveStep accepts an on-demand screenshot + Windows UIA tree from Desktop Companion,
+// plans the next single GUI action via gemini-helium Vision, and applies server-side Freefall safety gates.
+func (s *Server) handleSkyDiveStep(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 12<<20) // 12 MB ceiling for loopback downscaled frames
+	var req ai.SkyDiveStepRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid skydive payload: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		writeError(w, http.StatusBadRequest, "goal is required")
+		return
+	}
+	if req.MaxSteps <= 0 || req.MaxSteps > 15 {
+		req.MaxSteps = 10
+	}
+
+	stepCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	decision, err := s.aiSvc.PlanSkyDiveStep(stepCtx, req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	_ = s.store.AppendLog(r.Context(), nil, "SKYDIVE_STEP", map[string]any{
+		"goal":    req.Goal,
+		"step":    req.Step,
+		"action":  decision.Action,
+		"thought": decision.Thought,
+		"risky":   decision.Risky,
+	})
+	writeJSON(w, http.StatusOK, decision)
+}
+
+// handleSkyDiveReport logs SkyDive run completion/abort summaries and broadcasts a live toast + Telegram report.
+func (s *Server) handleSkyDiveReport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Goal    string `json:"goal"`
+		OK      bool   `json:"ok"`
+		Steps   int    `json:"steps"`
+		Summary string `json:"summary"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Goal) == "" {
+		writeError(w, http.StatusBadRequest, "goal is required")
+		return
+	}
+	goal := strings.TrimSpace(req.Goal)
+	summary := strings.TrimSpace(req.Summary)
+	if summary == "" {
+		if req.OK {
+			summary = "SkyDive selesai menjalankan tugas GUI."
+		} else {
+			summary = "SkyDive dihentikan sebelum selesai."
+		}
+	}
+	if len(summary) > 1000 {
+		summary = summary[:1000] + "..."
+	}
+
+	action := "SKYDIVE_COMPLETED"
+	icon := "🎯"
+	statusLabel := "Selesai"
+	if !req.OK {
+		action = "SKYDIVE_ABORTED"
+		icon = "🛑"
+		statusLabel = "Berhenti"
+	}
+
+	_ = s.store.AppendLog(r.Context(), nil, action, map[string]any{
+		"goal":    goal,
+		"ok":      req.OK,
+		"steps":   req.Steps,
+		"summary": summary,
+	})
+
+	s.hub.BroadcastEvent("skydive_result", map[string]any{
+		"goal":    goal,
+		"ok":      req.OK,
+		"steps":   req.Steps,
+		"summary": summary,
+	})
+
+	if s.notifier != nil {
+		msg := fmt.Sprintf("%s SkyDive %s (%d langkah)\nTugas: %s\n\nHasil:\n%s", icon, statusLabel, req.Steps, goal, summary)
 		go func() {
 			notifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
