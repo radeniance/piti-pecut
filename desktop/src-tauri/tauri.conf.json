@@ -45,6 +45,21 @@
         "transparent": false,
         "alwaysOnTop": false,
         "skipTaskbar": false
+      },
+      {
+        "label": "stopbar",
+        "title": "PiNiance SkyDive Stop",
+        "url": "index.html?window=stopbar",
+        "visible": false,
+        "focus": false,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "width": 360,
+        "height": 54
       }
     ],
     "security": {

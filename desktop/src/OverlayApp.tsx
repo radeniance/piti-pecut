@@ -131,6 +131,7 @@ export function OverlayApp() {
   const [caption, setCaption] = useState('Tahan Ctrl+Shift+Space untuk ngobrol, Bos.');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [exprOverride, setExprOverride] = useState<ExprOverride | null>(null);
+  const [skyRunning, setSkyRunning] = useState(false);
   const [skyCursor, setSkyCursor] = useState<SkyDiveCursor>({
     visible: false,
     nx: 500,
@@ -138,7 +139,7 @@ export function OverlayApp() {
     state: 'hidden',
     label: '',
     step: 0,
-    max_steps: 10,
+    max_steps: 35,
   });
 
   const [brainUrl, setBrainUrl] = useState(
@@ -164,6 +165,8 @@ export function OverlayApp() {
   const pendingConfirmRef = useRef<PendingConfirm | null>(pendingConfirm);
   const exprRef = useRef<ExprOverride | null>(exprOverride);
   const skyCursorRef = useRef<SkyDiveCursor>(skyCursor);
+  const skyRunningRef = useRef<boolean>(skyRunning);
+  const recentLinesRef = useRef<string[]>([]);
   const desiredMicRef = useRef<boolean>(false);
   const sessionStateRef = useRef<'OFF' | 'CONNECTING' | 'LIVE'>(sessionState);
   const chimeRef = useRef<boolean>(chimeEnabled);
@@ -179,6 +182,7 @@ export function OverlayApp() {
   pendingConfirmRef.current = pendingConfirm;
   exprRef.current = exprOverride;
   skyCursorRef.current = skyCursor;
+  skyRunningRef.current = skyRunning;
   sessionStateRef.current = sessionState;
   chimeRef.current = chimeEnabled;
   autoHideMsRef.current = autoHideMs;
@@ -221,8 +225,8 @@ export function OverlayApp() {
     setVisible(false);
     setExprOverride(null);
     setPhase('IDLE');
-    // Keep the transparent overlay window mounted if SkyDive Sakura Pink cursor is currently driving!
-    if (isTauri() && !skyCursorRef.current.visible) {
+    // Keep the transparent overlay window mounted if SkyDive Sakura Pink frame/cursor is active!
+    if (isTauri() && !skyCursorRef.current.visible && !skyRunningRef.current) {
       await invoke('hide_overlay').catch(() => undefined);
     }
   }, []);
@@ -433,8 +437,21 @@ export function OverlayApp() {
             if (et === 'output.transcript.stop') {
               const tid = String(msg.transcript_id || '');
               const entry = tid ? transcriptsRef.current.get(tid) : undefined;
-              if (entry && entry.source === 'model' && entry.text.trim()) {
-                setCaption(entry.text.trim());
+              if (entry && entry.text.trim()) {
+                const who = entry.source === 'user' ? 'Bos' : 'PiNiance';
+                recentLinesRef.current = [...recentLinesRef.current.slice(-14), `${who}: ${entry.text.trim()}`];
+                if (entry.source === 'model') {
+                  setCaption(entry.text.trim());
+                  // Trigger silent Hermes background reflection every 4 completed dialogue turns
+                  if (recentLinesRef.current.length >= 4 && recentLinesRef.current.length % 4 === 0 && isTauri()) {
+                    void invoke('trigger_brain_reflection', {
+                      brainUrl,
+                      apiSecret,
+                      transcript: recentLinesRef.current,
+                      force: false,
+                    }).catch(() => undefined);
+                  }
+                }
               }
               if (tid) transcriptsRef.current.delete(tid);
             }
@@ -538,7 +555,7 @@ export function OverlayApp() {
                 }
               } else if (name === 'skydive_gui') {
                 const goal = String(args.goal || '').trim();
-                const maxSteps = typeof args.max_steps === 'number' ? args.max_steps : 10;
+                const maxSteps = typeof args.max_steps === 'number' ? args.max_steps : 35;
                 emitLog('SKYDIVE_VOICE', goal);
                 if (isTauri()) {
                   toolResult = await invoke<Record<string, unknown>>('skydive_start', {
@@ -548,8 +565,9 @@ export function OverlayApp() {
                     apiSecret,
                   }).catch((e) => ({ ok: false, message: String(e) }));
                   if (toolResult.ok !== false) {
+                    setSkyRunning(true);
                     setExprOverride({ expression: 'wink', pose: 'present', fx: 'sparkle' });
-                    wakeOverlay('THINKING', `SkyDive: ${goal} (Esc 2x / gerak mouse = stop)`);
+                    wakeOverlay('THINKING', `SkyDive: ${goal} (klik STOP di atas atau Esc×2)`);
                     scheduleAutoHide(3200, true);
                   } else {
                     wakeOverlay('IDLE', String(toolResult.message || 'SkyDive gagal dimulai'));
@@ -749,11 +767,12 @@ export function OverlayApp() {
             if (isTauri()) await invoke('power_action', { action: String(p.action), confirmed: true }).catch(() => undefined);
           } else if (msg.type === 'laptop_skydive_gui' && p.goal) {
             const goal = String(p.goal);
-            const maxSteps = typeof p.max_steps === 'number' ? p.max_steps : 10;
+            const maxSteps = typeof p.max_steps === 'number' ? p.max_steps : 35;
             emitLog('REMOTE_SKYDIVE', goal);
             playChime([523.25, 659.25], 0.12, chimeRef.current);
+            setSkyRunning(true);
             setExprOverride({ expression: 'wink', pose: 'present', fx: 'sparkle' });
-            wakeOverlay('THINKING', `SkyDive: ${goal} (Esc 2x = stop)`);
+            wakeOverlay('THINKING', `SkyDive: ${goal} (klik STOP di atas atau Esc×2)`);
             if (isTauri()) {
               await invoke('skydive_start', { goal, maxSteps, brainUrl, apiSecret }).catch(() => undefined);
             }
@@ -848,10 +867,19 @@ export function OverlayApp() {
       }
     }).then((fn) => unsubs.push(fn));
 
+    void listen<{ running?: boolean }>('piniance-skydive-status', (ev) => {
+      if (typeof ev.payload?.running === 'boolean') {
+        setSkyRunning(ev.payload.running);
+        if (!ev.payload.running && !visibleRef.current && phaseRef.current === 'IDLE') {
+          void invoke('hide_overlay').catch(() => undefined);
+        }
+      }
+    }).then((fn) => unsubs.push(fn));
+
     void listen<SkyDiveCursor>('piniance-skydive-cursor', (ev) => {
       const next = ev.payload;
       setSkyCursor(next);
-      if (!next.visible && !visibleRef.current && phaseRef.current === 'IDLE') {
+      if (!next.visible && !skyRunningRef.current && !visibleRef.current && phaseRef.current === 'IDLE') {
         void invoke('hide_overlay').catch(() => undefined);
       }
     }).then((fn) => unsubs.push(fn));
@@ -859,6 +887,7 @@ export function OverlayApp() {
     void listen<{ ok: boolean; goal: string; steps: number; summary: string }>('piniance-skydive-result', (ev) => {
       const ok = Boolean(ev.payload.ok);
       const summary = ev.payload.summary || ev.payload.goal;
+      setSkyRunning(false);
       setSkyCursor((prev) => ({ ...prev, visible: false, state: 'hidden' }));
       emitLog(ok ? 'SKYDIVE_DONE' : 'SKYDIVE_STOP', summary.slice(0, 140));
       playChime(ok ? [523.25, 659.25, 783.99] : [330, 261.63], 0.14, chimeRef.current);
@@ -1040,7 +1069,7 @@ export function OverlayApp() {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const auraActive = auraEnabled && (phase === 'LISTENING' || phase === 'SPEAKING' || isHolding || skyCursor.visible);
+  const auraActive = auraEnabled && (phase === 'LISTENING' || phase === 'SPEAKING' || isHolding || skyRunning || skyCursor.visible);
   const cursorPxX = Math.round((skyCursor.nx / 1000) * (typeof window !== 'undefined' ? window.innerWidth : 1280));
   const cursorPxY = Math.round((skyCursor.ny / 1000) * (typeof window !== 'undefined' ? window.innerHeight : 720));
 
@@ -1048,6 +1077,11 @@ export function OverlayApp() {
     <div className="w-screen h-screen relative overflow-hidden bg-transparent pointer-events-none select-none">
       <div className={`ambient-edge-aura ${auraActive ? 'active' : 'idle'}`} />
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
+
+      {/* Antigravity-Style Sakura Pink Active Frame while SkyDive drives (100% Pure Click-Through) */}
+      {(skyRunning || skyCursor.visible) && (
+        <div className="fixed inset-0 z-40 pointer-events-none border-[3px] border-[#ee6b98] shadow-[inset_0_0_28px_rgba(238,107,152,0.36)] transition-opacity duration-200" />
+      )}
 
       {/* Full-Desktop Sakura Pink PiNiance SkyDive Cursor (100% Pure Click-Through) */}
       <div
@@ -1092,7 +1126,7 @@ export function OverlayApp() {
           </div>
           <div className="min-w-0 font-mono">
             <div className="text-[10px] leading-none text-[#3eb4d4] font-semibold">
-              SKYDIVE {skyCursor.step}/{skyCursor.max_steps || 10} · ESC×2 STOP
+              SKYDIVE #{skyCursor.step} · ESC×2 STOP
             </div>
             <div className="text-[11px] leading-tight text-white truncate mt-0.5">
               {skyCursor.label || 'Mengendalikan layar...'}

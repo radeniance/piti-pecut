@@ -75,3 +75,18 @@ func TestShouldSkipEmail(t *testing.T) {
 		t.Fatal("expected lecturer email NOT to be skipped")
 	}
 }
+
+func TestGmailWatcher_EvaluatedCachePreventsDuplicateAI(t *testing.T) {
+	w := NewGmailWatcher(nil, nil, nil, nil)
+	t0 := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+
+	if !w.shouldEvaluate("msg-abc-123", t0) {
+		t.Fatal("expected first sight of email ID to be evaluated")
+	}
+	if w.shouldEvaluate("msg-abc-123", t0.Add(90*time.Second)) {
+		t.Fatal("expected 90s re-poll of same unread email ID to be skipped (0 duplicate AI calls)")
+	}
+	if !w.shouldEvaluate("msg-abc-123", t0.Add(49*time.Hour)) {
+		t.Fatal("expected entry older than 48h to expire cleanly")
+	}
+}

@@ -130,6 +130,7 @@ export function useLiveVoiceSession({
   const pendingConfirmRef = useRef<PendingConfirmAction | null>(pendingConfirm);
   const quotaWarnedRef = useRef<boolean>(quotaWarned);
   const ctxLimitRef = useRef<number>(liveQuota?.context_limit || 131072);
+  const transcriptLinesRef = useRef<string[]>([]);
   const transcriptsRef = useRef<Map<string, { source: string; text: string }>>(new Map());
 
   micModeRef.current = micMode;
@@ -139,6 +140,9 @@ export function useLiveVoiceSession({
   ctxLimitRef.current = liveQuota?.context_limit || 131072;
 
   const appendLine = useCallback((speaker: TranscriptEntry['speaker'], text: string) => {
+    if (speaker === 'Bos' || speaker === 'PiNiance') {
+      transcriptLinesRef.current = [...transcriptLinesRef.current.slice(-14), `${speaker}: ${text}`];
+    }
     setTranscript((prev) => [...prev.slice(-24), { speaker, text }]);
   }, []);
 
@@ -149,6 +153,12 @@ export function useLiveVoiceSession({
   }, []);
 
   const cleanup = useCallback(() => {
+    // Silent Hermes-Lite auto-reflection when ending an active conversation with >= 2 dialogue lines
+    if (transcriptLinesRef.current.length >= 2) {
+      const snapshot = [...transcriptLinesRef.current];
+      transcriptLinesRef.current = [];
+      void brainApi.reflectSession(snapshot, false).catch(() => undefined);
+    }
     dcRef.current?.close();
     dcRef.current = null;
     pcRef.current?.close();

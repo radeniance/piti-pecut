@@ -148,3 +148,33 @@ type EscalationLog struct {
 	Details       json.RawMessage `json:"details"`
 	CreatedAt     time.Time       `json:"created_at"`
 }
+
+type MemoryTier string
+
+const (
+	MemoryTierCore    MemoryTier = "core"
+	MemoryTierArchive MemoryTier = "archive"
+)
+
+type MemoryCategory string
+
+const (
+	MemoryCategoryProfile    MemoryCategory = "profile"
+	MemoryCategoryHabit      MemoryCategory = "habit"
+	MemoryCategoryPreference MemoryCategory = "preference"
+	MemoryCategoryWorkflow   MemoryCategory = "workflow"
+	MemoryCategoryFact       MemoryCategory = "fact"
+)
+
+// UserMemory stores one Hermes-Lite durable fact, user habit, or learned workflow preference.
+type UserMemory struct {
+	ID         int64          `json:"id"`
+	Key        string         `json:"key"`
+	Tier       MemoryTier     `json:"tier"`
+	Category   MemoryCategory `json:"category"`
+	Content    string         `json:"content"`
+	Confidence int            `json:"confidence"`
+	UseCount   int            `json:"use_count"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+}

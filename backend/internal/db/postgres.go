@@ -19,6 +19,11 @@ var initMigrationSQL string
 //go:embed migrations/002_persona_settings.sql
 var personaMigrationSQL string
 
+//go:embed migrations/003_hermes_memory.sql
+var hermesMemoryMigrationSQL string
+
+const maxCoreMemories = 35
+
 // PostgresStore persists PiNiance Brain state to Supabase PostgreSQL via pgxpool.
 type PostgresStore struct {
 	pool *pgxpool.Pool
@@ -53,6 +58,10 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	if _, err := pool.Exec(ctx, personaMigrationSQL); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("apply persona migration: %w", err)
+	}
+	if _, err := pool.Exec(ctx, hermesMemoryMigrationSQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply hermes memory migration: %w", err)
 	}
 
 	return &PostgresStore{pool: pool}, nil
@@ -439,6 +448,133 @@ func (s *PostgresStore) ListLogs(ctx context.Context, limit int) ([]domain.Escal
 			return nil, err
 		}
 		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertMemory(ctx context.Context, mem domain.UserMemory) (domain.UserMemory, error) {
+	if mem.Tier == "" {
+		mem.Tier = domain.MemoryTierCore
+	}
+	if mem.Category == "" {
+		mem.Category = domain.MemoryCategoryFact
+	}
+	if mem.Confidence <= 0 || mem.Confidence > 100 {
+		mem.Confidence = 80
+	}
+
+	var out domain.UserMemory
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO user_memories (key, tier, category, content, confidence, use_count, updated_at)
+		VALUES ($1, $2, $3, $4, $5, 1, NOW())
+		ON CONFLICT (key) DO UPDATE SET
+			tier       = EXCLUDED.tier,
+			category   = EXCLUDED.category,
+			content    = EXCLUDED.content,
+			confidence = GREATEST(user_memories.confidence, EXCLUDED.confidence),
+			use_count  = user_memories.use_count + 1,
+			updated_at = NOW()
+		RETURNING id, key, tier, category, content, confidence, use_count, created_at, updated_at
+	`, mem.Key, mem.Tier, mem.Category, mem.Content, mem.Confidence).Scan(
+		&out.ID, &out.Key, &out.Tier, &out.Category, &out.Content,
+		&out.Confidence, &out.UseCount, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return out, err
+	}
+
+	// Keep Layer 1 Core bounded (<= maxCoreMemories) by demoting least-used oldest entries to unlimited Archive.
+	if out.Tier == domain.MemoryTierCore {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE user_memories
+			SET tier = 'archive', updated_at = NOW()
+			WHERE id IN (
+				SELECT id FROM user_memories
+				WHERE tier = 'core'
+				ORDER BY use_count DESC, updated_at DESC
+				OFFSET $1
+			)
+		`, maxCoreMemories)
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) ListMemories(ctx context.Context, tier string, limit int) ([]domain.UserMemory, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows pgx.Rows
+	var err error
+	if tier == "core" || tier == "archive" {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, key, tier, category, content, confidence, use_count, created_at, updated_at
+			FROM user_memories
+			WHERE tier = $1
+			ORDER BY use_count DESC, updated_at DESC
+			LIMIT $2
+		`, tier, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, key, tier, category, content, confidence, use_count, created_at, updated_at
+			FROM user_memories
+			ORDER BY CASE WHEN tier = 'core' THEN 0 ELSE 1 END, use_count DESC, updated_at DESC
+			LIMIT $1
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMemories(rows)
+}
+
+func (s *PostgresStore) SearchMemories(ctx context.Context, query string, limit int) ([]domain.UserMemory, error) {
+	if limit <= 0 {
+		limit = 8
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, key, tier, category, content, confidence, use_count, created_at, updated_at
+		FROM user_memories
+		WHERE search_tsv @@ plainto_tsquery('simple', $1)
+		   OR key ILIKE '%' || $1 || '%'
+		   OR content ILIKE '%' || $1 || '%'
+		ORDER BY ts_rank(search_tsv, plainto_tsquery('simple', $1)) DESC, use_count DESC, updated_at DESC
+		LIMIT $2
+	`, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMemories(rows)
+}
+
+func (s *PostgresStore) DeleteMemory(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM user_memories WHERE id = $1`, id)
+	return err
+}
+
+func (s *PostgresStore) CountMemories(ctx context.Context) (int, int, error) {
+	var coreCount, archiveCount int
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN tier = 'core' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tier = 'archive' THEN 1 ELSE 0 END), 0)
+		FROM user_memories
+	`).Scan(&coreCount, &archiveCount)
+	return coreCount, archiveCount, err
+}
+
+func scanMemories(rows pgx.Rows) ([]domain.UserMemory, error) {
+	var out []domain.UserMemory
+	for rows.Next() {
+		var m domain.UserMemory
+		if err := rows.Scan(
+			&m.ID, &m.Key, &m.Tier, &m.Category, &m.Content,
+			&m.Confidence, &m.UseCount, &m.CreatedAt, &m.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
 	}
 	return out, rows.Err()
 }

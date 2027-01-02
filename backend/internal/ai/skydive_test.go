@@ -106,3 +106,20 @@ func TestSanitizeAndGuardSkyDiveDecision_SensitiveWindowAbortAndClamp(t *testing
 		t.Fatalf("expected coordinates clamped to [0,1000], got (%d,%d)", clamped.X, clamped.Y)
 	}
 }
+
+func TestSanitizeReflectedMemoriesAndQuotaDetector(t *testing.T) {
+	items := sanitizeReflectedMemories([]ReflectedMemory{
+		{Key: " GitHub Repo Pref ", Category: "workflow", Content: "Use google_search + open_url for public repos", Tier: "core", Confidence: 92},
+		{Key: "", Category: "fact", Content: "should drop empty key"},
+		{Key: "invalid_cat", Category: "nonsense", Content: "Still valid fact", Tier: "weird", Confidence: 0},
+	})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 sanitized memories, got %d", len(items))
+	}
+	if items[0].Key != "github_repo_pref" || items[0].Category != "workflow" {
+		t.Fatalf("unexpected first sanitized memory: %+v", items[0])
+	}
+	if items[1].Category != "fact" || items[1].Tier != "core" || items[1].Confidence != 80 {
+		t.Fatalf("expected defaults for invalid category/tier/confidence, got %+v", items[1])
+	}
+}

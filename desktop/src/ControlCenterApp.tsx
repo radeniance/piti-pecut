@@ -24,9 +24,26 @@ interface Diagnostics {
   uia_found?: boolean;
   skydive_enabled?: boolean;
   skydive_running?: boolean;
+  skydive_planner_mode?: 'auto' | 'agy_pro';
   workspace_dir: string;
   ptt_hotkey: HotkeyPreset;
   ptt_label: string;
+}
+
+interface UserMemoryItem {
+  id: number;
+  key: string;
+  tier: 'core' | 'archive';
+  category: string;
+  content: string;
+  use_count: number;
+}
+
+interface PlaybookSkillItem {
+  slug: string;
+  name: string;
+  triggers: string[];
+  learned: boolean;
 }
 
 interface LiveLogEntry {
@@ -108,10 +125,14 @@ export function ControlCenterApp() {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmEvent | null>(null);
   const [skydiveEnabled, setSkydiveEnabled] = useState(true);
   const [skydiveRunning, setSkydiveRunning] = useState(false);
-  const [skydiveMaxSteps, setSkydiveMaxSteps] = useState(10);
+  const [skydivePlannerMode, setSkydivePlannerMode] = useState<'auto' | 'agy_pro'>('auto');
   const [skydiveGoal, setSkydiveGoal] = useState('');
   const [skydiveHideControl, setSkydiveHideControl] = useState(true);
-  const [skydiveStatusMsg, setSkydiveStatusMsg] = useState('Standby · Hybrid UIA + Vision (Esc×2 = Kill Switch)');
+  const [skydiveStatusMsg, setSkydiveStatusMsg] = useState('Standby · Jalan sampai selesai / klik STOP (Esc×2)');
+  const [memories, setMemories] = useState<UserMemoryItem[]>([]);
+  const [memoryCounts, setMemoryCounts] = useState({ core: 0, archive: 0 });
+  const [skills, setSkills] = useState<PlaybookSkillItem[]>([]);
+  const [reflecting, setReflecting] = useState(false);
   const [logs, setLogs] = useState<LiveLogEntry[]>([
     { time: nowHHMMSS(), tag: 'SYSTEM', detail: 'PiNiance Desktop Control Center aktif.' },
   ]);
@@ -161,6 +182,23 @@ export function ControlCenterApp() {
         const quota = (data.live_quota as Record<string, unknown>) || {};
         if (typeof quota.sessions_today === 'number') setSessionsToday(quota.sessions_today);
         if (typeof quota.daily_limit === 'number') setDailyLimit(quota.daily_limit);
+
+        // Fetch Hermes-Lite Memories & Playbook Skills
+        if (isTauri()) {
+          const memData = await invoke<{ core_count?: number; archive_count?: number; memories?: UserMemoryItem[] }>(
+            'fetch_brain_memories',
+            { brainUrl: targetUrl, apiSecret: targetSecret },
+          ).catch(() => null);
+          if (memData) {
+            setMemories(memData.memories || []);
+            setMemoryCounts({ core: memData.core_count || 0, archive: memData.archive_count || 0 });
+          }
+          const skData = await invoke<{ skills?: PlaybookSkillItem[] }>('fetch_brain_skills', {
+            brainUrl: targetUrl,
+            apiSecret: targetSecret,
+          }).catch(() => null);
+          if (skData) setSkills(skData.skills || []);
+        }
       } catch {
         setBrainOnline(false);
       }
@@ -195,6 +233,9 @@ export function ControlCenterApp() {
           setDiag(d);
           if (typeof d.skydive_enabled === 'boolean') setSkydiveEnabled(d.skydive_enabled);
           if (typeof d.skydive_running === 'boolean') setSkydiveRunning(d.skydive_running);
+          if (d.skydive_planner_mode === 'auto' || d.skydive_planner_mode === 'agy_pro') {
+            setSkydivePlannerMode(d.skydive_planner_mode);
+          }
         }
       }
       await refreshBrain(resolvedUrl, resolvedSecret);
@@ -404,6 +445,14 @@ export function ControlCenterApp() {
     pushLog('SKYDIVE', `Engine ${next ? 'ENABLED' : 'DISABLED'}`);
   };
 
+  const handleSelectPlannerMode = async (mode: 'auto' | 'agy_pro') => {
+    setSkydivePlannerMode(mode);
+    if (isTauri()) {
+      await invoke('skydive_set_planner_mode', { mode }).catch(() => undefined);
+    }
+    pushLog('SKYDIVE', `Planner -> ${mode === 'agy_pro' ? 'Antigravity Pro (agy.exe)' : 'Auto (Fast Cascade -> Pro Fallback)'}`);
+  };
+
   const handleRunSkyDive = async () => {
     const goal = skydiveGoal.trim();
     if (!goal || !isTauri()) return;
@@ -414,17 +463,53 @@ export function ControlCenterApp() {
     try {
       await invoke('skydive_start', {
         goal,
-        maxSteps: skydiveMaxSteps,
+        maxSteps: 35,
         brainUrl: brainUrl.trim(),
         apiSecret: apiSecret.trim(),
       });
       setSkydiveRunning(true);
       setSkydiveStatusMsg(`Menjalankan: ${goal}`);
-      pushLog('SKYDIVE_RUN', `${goal} (max ${skydiveMaxSteps} steps)`);
+      pushLog('SKYDIVE_RUN', goal);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setSkydiveStatusMsg(msg);
       pushLog('SKYDIVE_ERR', msg);
+    }
+  };
+
+  const handleDeleteMemory = async (id: number) => {
+    if (!isTauri()) return;
+    await invoke('delete_brain_memory', { brainUrl: brainUrl.trim(), apiSecret: apiSecret.trim(), id }).catch(() => undefined);
+    setMemories((prev) => prev.filter((m) => m.id !== id));
+    pushLog('MEMORY', `Memori #${id} dihapus`);
+  };
+
+  const handleDeleteSkill = async (slug: string) => {
+    if (!isTauri()) return;
+    await invoke('delete_brain_skill', { brainUrl: brainUrl.trim(), apiSecret: apiSecret.trim(), slug }).catch(() => undefined);
+    setSkills((prev) => prev.filter((s) => s.slug !== slug));
+    pushLog('SKILL', `Skill ${slug} dihapus`);
+  };
+
+  const handleManualReflect = async () => {
+    if (!isTauri() || reflecting) return;
+    setReflecting(true);
+    try {
+      const res = await invoke<{ summary?: string; memories_saved?: number; skill_saved?: string }>(
+        'trigger_brain_reflection',
+        {
+          brainUrl: brainUrl.trim(),
+          apiSecret: apiSecret.trim(),
+          transcript: logs.slice(0, 12).map((l) => `[${l.tag}] ${l.detail}`),
+          force: true,
+        },
+      );
+      pushLog('HERMES_LEARN', res.summary || `Tersimpan ${res.memories_saved || 0} memori baru`);
+      await refreshBrain();
+    } catch (err) {
+      pushLog('HERMES_ERR', String(err));
+    } finally {
+      setReflecting(false);
     }
   };
 
@@ -813,17 +898,30 @@ export function ControlCenterApp() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-white/10 text-[11px] text-[#94a3b8]">
-                <div className="flex items-center gap-2">
-                  <span>Max Steps:</span>
-                  <input
-                    type="range"
-                    min={4}
-                    max={15}
-                    value={skydiveMaxSteps}
-                    onChange={(e) => setSkydiveMaxSteps(Number(e.target.value))}
-                    className="w-24 accent-[#3eb4d4]"
-                  />
-                  <span className="font-mono text-white">{skydiveMaxSteps}</span>
+                <div className="flex items-center gap-1.5 font-mono">
+                  <span>Engine:</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleSelectPlannerMode('auto')}
+                    className={`px-2 py-0.5 border cursor-pointer ${
+                      skydivePlannerMode === 'auto'
+                        ? 'border-[#3eb4d4] bg-[#3eb4d4]/15 text-[#3eb4d4]'
+                        : 'border-white/15 text-[#94a3b8]'
+                    }`}
+                  >
+                    Auto (Fast→Pro)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSelectPlannerMode('agy_pro')}
+                    className={`px-2 py-0.5 border cursor-pointer ${
+                      skydivePlannerMode === 'agy_pro'
+                        ? 'border-[#ee6b98] bg-[#ee6b98]/15 text-[#ee6b98]'
+                        : 'border-white/15 text-[#94a3b8]'
+                    }`}
+                  >
+                    Antigravity Pro
+                  </button>
                 </div>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
@@ -834,7 +932,7 @@ export function ControlCenterApp() {
                   />
                   <span>Auto-hide window saat Run</span>
                 </label>
-                <span className="font-mono text-[#3eb4d4]">Kill Switch: Esc×2 / Gerak Mouse</span>
+                <span className="font-mono text-[#3eb4d4]">Jalan sampai selesai / STOP (Esc×2)</span>
               </div>
             </section>
           </div>
@@ -905,6 +1003,89 @@ export function ControlCenterApp() {
                     {saving ? 'Menyimpan...' : 'Simpan & Sync'}
                   </button>
                 </div>
+              </div>
+            </section>
+
+            {/* Hermes-Lite Auto-Learning Memory & Playbook Skills Inspector */}
+            <section className="border border-white/10 bg-[#12161e] p-4 space-y-2.5">
+              <div className="flex items-center justify-between font-mono text-xs gap-2">
+                <span className="font-semibold uppercase tracking-wider text-[#ee6b98]">
+                  HERMES MEMORY &amp; SKILLS
+                </span>
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="text-[#3eb4d4]">
+                    {memoryCounts.core} Core · {memoryCounts.archive} Arch · {skills.length} Skills
+                  </span>
+                  <button
+                    type="button"
+                    disabled={reflecting || !brainOnline}
+                    onClick={() => void handleManualReflect()}
+                    className="px-2 py-0.5 border border-[#3eb4d4]/50 text-[#3eb4d4] hover:bg-[#3eb4d4]/15 cursor-pointer disabled:opacity-40"
+                  >
+                    {reflecting ? 'Belajar...' : 'Reflect'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Active Playbook Skills (*.md) */}
+              <div className="flex flex-wrap gap-1.5">
+                {skills.length === 0 ? (
+                  <span className="text-[11px] font-mono text-[#64748b]">Belum ada playbook skills/*.md</span>
+                ) : (
+                  skills.map((sk) => (
+                    <span
+                      key={sk.slug}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-mono border ${
+                        sk.learned
+                          ? 'border-[#ee6b98]/60 bg-[#ee6b98]/10 text-[#ee6b98]'
+                          : 'border-white/15 bg-[#090c10] text-[#cbd5e1]'
+                      }`}
+                    >
+                      <span>{sk.name}</span>
+                      {sk.learned && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSkill(sk.slug)}
+                          className="text-white/60 hover:text-white cursor-pointer"
+                          title="Hapus skill hasil belajar"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))
+                )}
+              </div>
+
+              {/* Learned User Memories */}
+              <div className="border border-white/10 bg-[#090c10] p-2 max-h-36 overflow-y-auto space-y-1.5 font-mono text-[11px]">
+                {memories.length === 0 ? (
+                  <div className="text-[#64748b]">
+                    Belum ada memori tersimpan. PiNiance akan belajar kebiasaanmu otomatis seiring ngobrol.
+                  </div>
+                ) : (
+                  memories.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-start justify-between gap-2 border-b border-white/5 pb-1 last:border-none"
+                    >
+                      <div className="min-w-0">
+                        <span className={m.tier === 'core' ? 'text-[#ee6b98]' : 'text-[#64748b]'}>
+                          [{m.category}]
+                        </span>{' '}
+                        <span className="text-[#e2e8f0]">{m.content}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMemory(m.id)}
+                        className="text-[#64748b] hover:text-[#f85149] shrink-0 cursor-pointer px-1"
+                        title="Hapus memori"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
             </section>
 

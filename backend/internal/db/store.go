@@ -41,4 +41,11 @@ type Store interface {
 	// Audit logs
 	AppendLog(ctx context.Context, itemID *int64, action string, details any) error
 	ListLogs(ctx context.Context, limit int) ([]domain.EscalationLog, error)
+
+	// Hermes-Lite 2-Tier Memory (bounded Core + unlimited searchable Archive)
+	UpsertMemory(ctx context.Context, mem domain.UserMemory) (domain.UserMemory, error)
+	ListMemories(ctx context.Context, tier string, limit int) ([]domain.UserMemory, error)
+	SearchMemories(ctx context.Context, query string, limit int) ([]domain.UserMemory, error)
+	DeleteMemory(ctx context.Context, id int64) error
+	CountMemories(ctx context.Context) (coreCount int, archiveCount int, err error)
 }

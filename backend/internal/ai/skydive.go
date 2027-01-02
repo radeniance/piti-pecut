@@ -52,6 +52,8 @@ type SkyDiveStepRequest struct {
 	RawRGBBase64    string                `json:"raw_rgb_base64,omitempty"`
 	ImageWidth      int                   `json:"image_width,omitempty"`
 	ImageHeight     int                   `json:"image_height,omitempty"`
+	MatchedSkills   string                `json:"-"`
+	CoreMemories    []string              `json:"-"`
 }
 
 // SkyDiveStepDecision is the single atomic GUI action returned by Gemini Vision + server safety gates.
@@ -69,6 +71,7 @@ type SkyDiveStepDecision struct {
 	Risky         bool   `json:"risky"`
 	ConfirmReason string `json:"confirm_reason,omitempty"`
 	Summary       string `json:"summary,omitempty"`
+	ModelUsed     string `json:"model_used,omitempty"`
 }
 
 var validSkyDiveActions = map[string]bool{
@@ -316,7 +319,13 @@ RULES:
 3. For scroll: positive scroll_delta scrolls UP (e.g. 360), negative scrolls DOWN (e.g. -360). Position cursor (x, y) inside the scrollable pane first.
 4. For type: click the input field first if not already focused, OR if focused, emit action="type" with text.
 5. SAFETY: Set action="ask_confirm" and risky=true BEFORE any payment/checkout, file deletion, sending emails/messages, publishing posts, uninstalling software, or entering passwords. Never guess passwords.
-6. Never click PiNiance's own corner overlay HUD card.
+6. Never click PiNiance's own corner overlay HUD card or top-center floating Stop Bar.
+
+MATCHED PLAYBOOK SKILLS (follow these shortcuts/workflows when applicable):
+%s
+
+USER HABITS & WORKFLOW PREFERENCES:
+%s
 
 CURRENT STATE:
 - Goal: %s
@@ -325,6 +334,7 @@ CURRENT STATE:
 - Previous Step Changed Screen: %v
 - Recent History: %s
 - UIA Interactive Elements: %s`,
+		req.MatchedSkills, strings.Join(req.CoreMemories, "\n"),
 		req.Goal, req.Step, req.MaxSteps, req.ActiveWindow, req.ScreenChanged, string(histJSON), string(uiaJSON),
 	)
 
@@ -338,7 +348,7 @@ CURRENT STATE:
 		Temperature:      genai.Ptr[float32](0.1),
 	}
 
-	resp, err := s.client.Models.GenerateContent(ctx, s.cfg.GeminiClassifierModel, contents, cfg)
+	resp, modelUsed, err := s.generateWithFallback(ctx, contents, cfg)
 	if err != nil {
 		return SkyDiveStepDecision{}, fmt.Errorf("gemini skydive plan failed: %w", err)
 	}
@@ -352,11 +362,14 @@ CURRENT STATE:
 	var dec SkyDiveStepDecision
 	if err := json.Unmarshal([]byte(raw), &dec); err != nil {
 		return SkyDiveStepDecision{
-			Action:  "abort",
-			Thought: "Respons vision planner tidak valid.",
-			Summary: "Planner gagal membaca format langkah layar, silakan ulangi Bos.",
+			Action:    "abort",
+			Thought:   "Respons vision planner tidak valid.",
+			Summary:   "Planner gagal membaca format langkah layar, silakan ulangi Bos.",
+			ModelUsed: modelUsed,
 		}, nil
 	}
 
-	return SanitizeAndGuardSkyDiveDecision(dec, req), nil
+	out := SanitizeAndGuardSkyDiveDecision(dec, req)
+	out.ModelUsed = modelUsed
+	return out, nil
 }

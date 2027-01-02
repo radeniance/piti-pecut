@@ -1,15 +1,34 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
+
+pub const PLANNER_AUTO: u8 = 0;
+pub const PLANNER_AGY_PRO: u8 = 1;
 
 pub static SKYDIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static SKYDIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 pub static SKYDIVE_ABORT: AtomicBool = AtomicBool::new(false);
+pub static SKYDIVE_PLANNER_MODE: AtomicU8 = AtomicU8::new(PLANNER_AUTO);
+
+pub fn planner_mode_key(mode: u8) -> &'static str {
+    match mode {
+        PLANNER_AGY_PRO => "agy_pro",
+        _ => "auto",
+    }
+}
+
+pub fn parse_planner_mode(raw: &str) -> Option<u8> {
+    match raw.trim().to_lowercase().as_str() {
+        "auto" | "fast" => Some(PLANNER_AUTO),
+        "agy_pro" | "agy" | "pro" => Some(PLANNER_AGY_PRO),
+        _ => None,
+    }
+}
 
 static CONFIRM_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>> = OnceLock::new();
 static UIA_WORKER: OnceLock<Mutex<Option<UiaWorker>>> = OnceLock::new();
@@ -43,7 +62,8 @@ pub fn check_double_esc(is_down: bool, now_ms: u64, state: &mut DoubleEscState) 
     false
 }
 
-/// "Your Input Wins" human mouse preemption check.
+/// "Your Input Wins" helper (retained for tests / optional future toggle).
+#[allow(dead_code)]
 pub fn has_human_override(
     expected_x: i32,
     expected_y: i32,
@@ -672,6 +692,7 @@ pub fn trigger_abort(app: &AppHandle, reason: &str) {
             let _ = tx.send(false);
         }
     }
+    hide_stopbar(app);
     emit_cursor(app, false, 500, 500, "hidden", "", 0, 0);
     let _ = app.emit(
         "piniance-skydive-status",
@@ -726,6 +747,232 @@ fn ensure_overlay_visible(app: &AppHandle) {
     }
 }
 
+pub fn show_stopbar(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("stopbar") {
+        if let Ok(Some(monitor)) = win.primary_monitor() {
+            let pos = monitor.position();
+            let size = monitor.size();
+            let bar_w = win.outer_size().map(|s| s.width as i32).unwrap_or(360);
+            let target_x = pos.x + ((size.width as i32 - bar_w) / 2).max(0);
+            let target_y = pos.y + 12;
+            let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
+        }
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.show();
+    }
+}
+
+pub fn hide_stopbar(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("stopbar") {
+        let _ = win.hide();
+    }
+}
+
+/// Zero-dependency valid RGB PNG encoder (stored DEFLATE blocks) used when writing local frame.png for agy.exe Pro fallback.
+pub fn encode_rgb_png(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let row_bytes = width * 3;
+    let mut raw = Vec::with_capacity(height * (1 + row_bytes));
+    for y in 0..height {
+        raw.push(0); // PNG filter None
+        let off = y * row_bytes;
+        let end = (off + row_bytes).min(rgb.len());
+        raw.extend_from_slice(&rgb[off..end]);
+    }
+
+    // Zlib stream using uncompressed stored DEFLATE blocks (max 65535 bytes/block)
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let is_final = if pos + chunk_len >= raw.len() { 1u8 } else { 0u8 };
+        zlib.push(is_final);
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    // Adler-32 checksum
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Parses `agy.exe --output-format json --json-schema` stdout into (PlannerDecision, conversation_id).
+pub fn parse_agy_skydive_output(stdout: &str) -> Result<(PlannerDecision, Option<String>), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("parse agy json envelope: {e}"))?;
+    let conv_id = parsed
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    if let Some(structured) = parsed.get("structured_output") {
+        if structured.is_object() {
+            let dec: PlannerDecision = serde_json::from_value(structured.clone())
+                .map_err(|e| format!("parse agy structured_output: {e}"))?;
+            return Ok((dec, conv_id));
+        }
+    }
+    if let Some(resp_str) = parsed.get("response").and_then(|v| v.as_str()) {
+        let clean = resp_str
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        let dec: PlannerDecision =
+            serde_json::from_str(clean).map_err(|e| format!("parse agy response text: {e}"))?;
+        return Ok((dec, conv_id));
+    }
+    Err("agy output contained neither structured_output nor response JSON".into())
+}
+
+fn skydive_json_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["click", "double_click", "right_click", "drag", "type", "hotkey", "scroll", "wait", "ask_confirm", "done", "abort"]
+            },
+            "planned_action": { "type": "string" },
+            "x": { "type": "integer" },
+            "y": { "type": "integer" },
+            "x2": { "type": "integer" },
+            "y2": { "type": "integer" },
+            "text": { "type": "string" },
+            "scroll_delta": { "type": "integer" },
+            "thought": { "type": "string" },
+            "confirm_reason": { "type": "string" },
+            "summary": { "type": "string" }
+        },
+        "required": ["action", "thought", "x", "y"]
+    })
+}
+
+fn plan_via_agy_pro(
+    agy_bin: &Path,
+    rgb: &[u8],
+    dst_w: usize,
+    dst_h: usize,
+    resume_conv: Option<&str>,
+    goal: &str,
+    step: usize,
+    budget: usize,
+    active_window: &str,
+    screen_changed: bool,
+    uia: &UiaSnapshot,
+    history: &[HistoryEntry],
+) -> Result<(PlannerDecision, Option<String>), String> {
+    let tmp_dir = std::env::temp_dir().join("piniance-skydive-agy");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp dir: {e}"))?;
+    let frame_path = tmp_dir.join("frame.png");
+    let schema_path = tmp_dir.join("skydive-schema.json");
+
+    let png_bytes = encode_rgb_png(rgb, dst_w, dst_h);
+    std::fs::write(&frame_path, png_bytes).map_err(|e| format!("write frame.png: {e}"))?;
+    if !schema_path.is_file() {
+        let schema_str = serde_json::to_string(&skydive_json_schema()).unwrap_or_default();
+        std::fs::write(&schema_path, schema_str).map_err(|e| format!("write schema: {e}"))?;
+    }
+
+    let uia_json = serde_json::to_string(&uia.elements).unwrap_or_else(|_| "[]".into());
+    let hist_json = serde_json::to_string(history).unwrap_or_else(|_| "[]".into());
+
+    let prompt = format!(
+        "Read the screenshot at {} using read_file and plan the SINGLE NEXT Windows GUI action for goal: \"{}\". \
+         Normalized coords 0..1000. Prefer UIA nx/ny when available. Never click PiNiance HUD or top-center Stop bar. \
+         Return action=\"ask_confirm\" before payment/delete/send/password. \
+         Step {}/{} | ActiveWindow=\"{}\" | ScreenChanged={} | History={} | UIA={}",
+        frame_path.display(),
+        goal,
+        step,
+        budget,
+        active_window,
+        screen_changed,
+        hist_json,
+        uia_json
+    );
+
+    let mut cmd = Command::new(agy_bin);
+    cmd.args([
+        "--print",
+        &prompt,
+        "--model",
+        "gemini-helium-low",
+        "--effort",
+        "low",
+        "--mode",
+        "auto",
+        "--disable-slash-commands",
+        "--add-dir",
+        &tmp_dir.to_string_lossy(),
+        "--output-format",
+        "json",
+        "--json-schema",
+        &schema_path.to_string_lossy(),
+        "--print-timeout",
+        "60s",
+    ]);
+    if let Some(cid) = resume_conv {
+        if !cid.trim().is_empty() {
+            cmd.args(["--resume", cid]);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let out = cmd.output().map_err(|e| format!("spawn agy.exe failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        return Err(format!("agy Pro planner failed: {}", stderr.trim()));
+    }
+    parse_agy_skydive_output(&stdout)
+}
+
 #[cfg(target_os = "windows")]
 fn smooth_move_with_override_check(
     app: &AppHandle,
@@ -740,28 +987,19 @@ fn smooth_move_with_override_check(
 ) -> Result<(i32, i32), String> {
     let (start_x, start_y) = win32::cursor_pos();
     let (end_x, end_y) = norm_to_physical(target_nx, target_ny, screen_w, screen_h);
-    let mut last_x = start_x;
-    let mut last_y = start_y;
 
     const FRAMES: usize = 12;
     for i in 1..=FRAMES {
+        // Explicit Stop Bar button or Double-Esc halts immediately; nudging the mouse no longer cancels!
         if SKYDIVE_ABORT.load(Ordering::Relaxed) {
-            return Err("Dihentikan oleh Bos (Double-Esc).".into());
-        }
-        let (cur_x, cur_y) = win32::cursor_pos();
-        if has_human_override(last_x, last_y, cur_x, cur_y, 42) {
-            SKYDIVE_ABORT.store(true, Ordering::SeqCst);
-            return Err("SkyDive berhenti: kendali mouse diambil alih oleh Bos.".into());
+            return Err("SkyDive dihentikan oleh Bos.".into());
         }
         let t = i as f64 / FRAMES as f64;
-        // Cubic ease-out for silky human-like glide
         let ease = 1.0 - (1.0 - t).powi(3);
         let ix = (start_x as f64 + (end_x - start_x) as f64 * ease).round() as i32;
         let iy = (start_y as f64 + (end_y - start_y) as f64 * ease).round() as i32;
 
         win32::send_mouse_abs(ix, iy, screen_w, screen_h, win32::MOUSEEVENTF_MOVE, 0);
-        last_x = ix;
-        last_y = iy;
 
         let cur_nx = ((ix as f64 / screen_w.max(1) as f64) * 1000.0).round() as i32;
         let cur_ny = ((iy as f64 / screen_h.max(1) as f64) * 1000.0).round() as i32;
@@ -783,7 +1021,7 @@ struct HistoryEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct PlannerDecision {
+pub struct PlannerDecision {
     action: String,
     #[serde(default)]
     planned_action: String,
@@ -881,7 +1119,7 @@ fn execute_atomic_action(
     }
 }
 
-/// Starts an asynchronous SkyDive GUI automation loop on Windows.
+/// Starts an asynchronous SkyDive GUI automation loop on Windows (runs until done/stopped, internal circuit breaker 35 steps).
 pub fn spawn_skydive_run(
     app: AppHandle,
     goal: String,
@@ -889,16 +1127,17 @@ pub fn spawn_skydive_run(
     brain_url: String,
     api_secret: String,
     workspace_dir: PathBuf,
+    agy_bin: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
     if !SKYDIVE_ENABLED.load(Ordering::Relaxed) {
         return Err("SkyDive Engine sedang dimatikan di Control Center.".into());
     }
     if SKYDIVE_RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("SkyDive sedang menjalankan tugas lain. Tekan Esc 2x untuk menghentikan dulu.".into());
+        return Err("SkyDive sedang menjalankan tugas lain. Klik STOP atau tekan Esc 2x dulu.".into());
     }
     SKYDIVE_ABORT.store(false, Ordering::SeqCst);
 
-    let budget = max_steps.clamp(1, 15);
+    let budget = max_steps.clamp(1, 35);
     let goal_owned = goal.trim().to_string();
 
     tauri::async_runtime::spawn(async move {
@@ -909,8 +1148,11 @@ pub fn spawn_skydive_run(
         let mut prev_hash: u64 = 0;
         let mut last_sig = String::new();
         let mut repeat_count = 0usize;
+        let mut use_agy_pro = SKYDIVE_PLANNER_MODE.load(Ordering::Relaxed) == PLANNER_AGY_PRO;
+        let mut agy_conv_id: Option<String> = None;
 
         ensure_overlay_visible(&app);
+        show_stopbar(&app);
         let _ = app.emit(
             "piniance-skydive-status",
             serde_json::json!({
@@ -919,7 +1161,7 @@ pub fn spawn_skydive_run(
                 "goal": goal_owned,
                 "step": 0,
                 "max_steps": budget,
-                "message": format!("SkyDive mulai: {goal_owned}"),
+                "message": format!("SkyDive aktif: {goal_owned}"),
             }),
         );
 
@@ -931,12 +1173,11 @@ pub fn spawn_skydive_run(
 
         for step in 1..=budget {
             if SKYDIVE_ABORT.load(Ordering::Relaxed) {
-                summary = "SkyDive dihentikan oleh Bos (Double-Esc / Mouse Override).".into();
+                summary = "SkyDive dihentikan oleh Bos.".into();
                 break;
             }
             steps_done = step;
 
-            // Hide cursor pill briefly before capturing so vision never mistakes PiNiance's cursor for UI
             emit_cursor(&app, false, 500, 500, "thinking", "", step, budget);
             tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -948,17 +1189,17 @@ pub fn spawn_skydive_run(
                     let screen = win32::capture_primary_rgb(1120)?;
                     let uia = query_warm_uia(&ws_clone);
                     let rgb_b64 = encode_base64(&screen.rgb);
-                    Ok::<_, String>((screen.screen_w, screen.screen_h, screen.dst_w, screen.dst_h, screen.frame_hash, rgb_b64, uia))
+                    Ok::<_, String>((screen.screen_w, screen.screen_h, screen.dst_w, screen.dst_h, screen.frame_hash, screen.rgb, rgb_b64, uia))
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
                     let _ = ws_clone;
-                    Err::<(i32, i32, usize, usize, u64, String, UiaSnapshot), String>("SkyDive requires Windows".into())
+                    Err::<(i32, i32, usize, usize, u64, Vec<u8>, String, UiaSnapshot), String>("SkyDive requires Windows".into())
                 }
             })
             .await;
 
-            let (screen_w, screen_h, dst_w, dst_h, frame_hash, rgb_b64, uia) = match capture_res {
+            let (screen_w, screen_h, dst_w, dst_h, frame_hash, rgb_raw, rgb_b64, uia) = match capture_res {
                 Ok(Ok(data)) => data,
                 Ok(Err(e)) => {
                     summary = format!("Gagal menangkap layar: {e}");
@@ -978,13 +1219,14 @@ pub fn spawn_skydive_run(
             let screen_changed = step == 1 || frame_hash != prev_hash;
             prev_hash = frame_hash;
 
+            let engine_label = if use_agy_pro { "Antigravity Pro" } else { "Fast Vision" };
             emit_cursor(
                 &app,
                 true,
                 500,
                 500,
                 "thinking",
-                &format!("Analisa layar ({step}/{budget})..."),
+                &format!("Analisa layar #{step} ({engine_label})..."),
                 step,
                 budget,
             );
@@ -996,54 +1238,137 @@ pub fn spawn_skydive_run(
                     "goal": goal_owned,
                     "step": step,
                     "max_steps": budget,
-                    "message": format!("Langkah {step}/{budget}: menganalisa layar ({})", uia.window),
+                    "message": format!("Langkah #{step} ({engine_label}): {}", uia.window),
                 }),
             );
 
-            // 2. Ask decoupled Go Brain gemini-helium Vision planner for 1 atomic step
-            let payload = serde_json::json!({
-                "goal": goal_owned,
-                "step": step,
-                "max_steps": budget,
-                "active_window": uia.window,
-                "sensitive_window": uia.sensitive,
-                "screen_changed": screen_changed,
-                "uia_elements": uia.elements,
-                "history": history,
-                "raw_rgb_base64": rgb_b64,
-                "image_width": dst_w,
-                "image_height": dst_h,
-            });
+            // 2. Plan next step via Fast Brain Multi-Model Cascade OR Antigravity Pro (agy.exe) fallback!
+            let mut decision_opt: Option<PlannerDecision> = None;
 
-            let resp = client
-                .post(&step_endpoint)
-                .header("Content-Type", "application/json")
-                .header("X-PiNiance-Secret", &api_secret)
-                .json(&payload)
-                .send()
-                .await;
+            if !use_agy_pro {
+                let payload = serde_json::json!({
+                    "goal": goal_owned,
+                    "step": step,
+                    "max_steps": budget,
+                    "active_window": uia.window,
+                    "sensitive_window": uia.sensitive,
+                    "screen_changed": screen_changed,
+                    "uia_elements": uia.elements,
+                    "history": history,
+                    "raw_rgb_base64": rgb_b64,
+                    "image_width": dst_w,
+                    "image_height": dst_h,
+                });
+
+                match client
+                    .post(&step_endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("X-PiNiance-Secret", &api_secret)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => match r.json::<PlannerDecision>().await {
+                        Ok(d) => decision_opt = Some(d),
+                        Err(e) => {
+                            summary = format!("Gagal parse keputusan SkyDive: {e}");
+                            break;
+                        }
+                    },
+                    Ok(r) if r.status().as_u16() == 429 && agy_bin.is_some() => {
+                        // Seamless auto-failover to Bos's Google AI Pro Antigravity CLI quota!
+                        use_agy_pro = true;
+                        let _ = app.emit(
+                            "piniance-overlay-log",
+                            serde_json::json!({
+                                "tag": "SKYDIVE_PRO",
+                                "detail": "Kuota AI Studio penuh (429) -> beralih otomatis ke Antigravity Pro (agy.exe)!",
+                            }),
+                        );
+                        let _ = app.emit(
+                            "piniance-skydive-status",
+                            serde_json::json!({
+                                "running": true,
+                                "state": "thinking",
+                                "goal": goal_owned,
+                                "step": step,
+                                "max_steps": budget,
+                                "message": "Beralih ke kuota Antigravity Pro (agy.exe)...",
+                            }),
+                        );
+                    }
+                    Ok(r) => {
+                        let st = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        summary = format!("Brain SkyDive HTTP {st}: {body}");
+                        break;
+                    }
+                    Err(e) => {
+                        summary = format!("Brain SkyDive tidak terjangkau: {e}");
+                        break;
+                    }
+                }
+            }
+
+            if decision_opt.is_none() && use_agy_pro {
+                if let Some(ref agy_path) = agy_bin {
+                    let agy_p = agy_path.clone();
+                    let rgb_c = rgb_raw.clone();
+                    let conv_c = agy_conv_id.clone();
+                    let goal_c = goal_owned.clone();
+                    let win_c = uia.window.clone();
+                    let uia_c = uia.clone();
+                    let hist_c = history.clone();
+
+                    let agy_res = tauri::async_runtime::spawn_blocking(move || {
+                        plan_via_agy_pro(
+                            &agy_p,
+                            &rgb_c,
+                            dst_w,
+                            dst_h,
+                            conv_c.as_deref(),
+                            &goal_c,
+                            step,
+                            budget,
+                            &win_c,
+                            screen_changed,
+                            &uia_c,
+                            &hist_c,
+                        )
+                    })
+                    .await;
+
+                    match agy_res {
+                        Ok(Ok((d, cid))) => {
+                            if cid.is_some() {
+                                agy_conv_id = cid;
+                            }
+                            decision_opt = Some(d);
+                        }
+                        Ok(Err(e)) => {
+                            summary = format!("Antigravity Pro SkyDive gagal: {e}");
+                            break;
+                        }
+                        Err(e) => {
+                            summary = format!("Worker Antigravity Pro gagal: {e}");
+                            break;
+                        }
+                    }
+                } else {
+                    summary = "Kuota AI Studio habis dan agy.exe belum ditemukan di laptop.".into();
+                    break;
+                }
+            }
 
             if SKYDIVE_ABORT.load(Ordering::Relaxed) {
                 summary = "SkyDive dihentikan oleh Bos.".into();
                 break;
             }
 
-            let decision: PlannerDecision = match resp {
-                Ok(r) if r.status().is_success() => match r.json::<PlannerDecision>().await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        summary = format!("Gagal parse keputusan SkyDive: {e}");
-                        break;
-                    }
-                },
-                Ok(r) => {
-                    let st = r.status();
-                    let body = r.text().await.unwrap_or_default();
-                    summary = format!("Brain SkyDive HTTP {st}: {body}");
-                    break;
-                }
-                Err(e) => {
-                    summary = format!("Brain SkyDive tidak terjangkau: {e}");
+            let decision = match decision_opt {
+                Some(d) => d,
+                None => {
+                    summary = "Planner tidak mengembalikan langkah valid.".into();
                     break;
                 }
             };
@@ -1052,7 +1377,18 @@ pub fn spawn_skydive_run(
                 "piniance-overlay-log",
                 serde_json::json!({
                     "tag": "SKYDIVE",
-                    "detail": format!("Step {step}/{budget} [{}]: {}", decision.action, decision.thought),
+                    "detail": format!("Step #{step} [{}]: {}", decision.action, decision.thought),
+                }),
+            );
+            let _ = app.emit(
+                "piniance-skydive-status",
+                serde_json::json!({
+                    "running": true,
+                    "state": decision.action,
+                    "goal": goal_owned,
+                    "step": step,
+                    "max_steps": budget,
+                    "message": decision.thought,
                 }),
             );
 
@@ -1074,12 +1410,12 @@ pub fn spawn_skydive_run(
                 break;
             }
 
-            // Freefall stall protection: abort if repeating exact same action without screen change
+            // Stall protection: abort if repeating identical action 3 times without screen change
             let sig = format!("{}:{}:{}:{}", decision.action, decision.x / 12, decision.y / 12, decision.text);
             if !screen_changed && sig == last_sig {
                 repeat_count += 1;
-                if repeat_count >= 2 {
-                    summary = "SkyDive berhenti otomatis karena layar tidak berubah setelah aksi diulang (mungkin jendela Admin/UAC atau tombol tidak merespons).".into();
+                if repeat_count >= 3 {
+                    summary = "SkyDive berhenti otomatis karena layar tidak berubah setelah 3x percobaan (mungkin jendela Admin/UAC atau elemen tidak merespons).".into();
                     break;
                 }
             } else {
@@ -1211,6 +1547,7 @@ pub fn spawn_skydive_run(
 
         release_stuck_modifiers();
         SKYDIVE_RUNNING.store(false, Ordering::SeqCst);
+        hide_stopbar(&app);
         emit_cursor(&app, false, 500, 500, "hidden", "", steps_done, budget);
 
         let _ = app.emit(
@@ -1250,6 +1587,22 @@ pub fn spawn_skydive_run(
             }))
             .send()
             .await;
+
+        // Silent Hermes-Lite Reflection trigger after SkyDive finishes
+        let reflect_url = format!("{}/api/memory/reflect", brain_url.trim_end_matches('/'));
+        let _ = client
+            .post(&reflect_url)
+            .header("Content-Type", "application/json")
+            .header("X-PiNiance-Secret", &api_secret)
+            .json(&serde_json::json!({
+                "transcript": [
+                    format!("SkyDive Goal: {goal_owned}"),
+                    format!("SkyDive Outcome ({steps_done} steps, ok={ok}): {summary}")
+                ],
+                "force": false
+            }))
+            .send()
+            .await;
     });
 
     Ok(serde_json::json!({
@@ -1257,7 +1610,7 @@ pub fn spawn_skydive_run(
         "status": "started",
         "goal": goal,
         "max_steps": budget,
-        "message": "SkyDive Engine mulai jalan dengan kursor Sakura Pink. Tekan Esc 2x atau gerakin mouse kapan aja untuk stop, Bos."
+        "message": "SkyDive Engine aktif dengan bingkai Sakura Pink. Klik tombol STOP di atas layar atau tekan Esc 2x kapan aja untuk berhenti, Bos."
     }))
 }
 
@@ -1319,5 +1672,20 @@ mod tests {
     #[test]
     fn test_win32_input_struct_abi_size() {
         assert_eq!(std::mem::size_of::<win32::Input>(), 40);
+    }
+
+    #[test]
+    fn test_encode_rgb_png_and_parse_agy_output() {
+        let rgb = vec![238u8, 107, 152, 62, 180, 212, 20, 24, 32, 255, 255, 255];
+        let png = encode_rgb_png(&rgb, 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+
+        let sample = r#"{"conversation_id":"conv-123","status":"SUCCESS","structured_output":{"action":"click","thought":"Klik tombol Export","x":910,"y":60}}"#;
+        let (dec, cid) = parse_agy_skydive_output(sample).expect("parse agy json");
+        assert_eq!(cid.as_deref(), Some("conv-123"));
+        assert_eq!(dec.action, "click");
+        assert_eq!(dec.x, 910);
+        assert_eq!(dec.y, 60);
     }
 }

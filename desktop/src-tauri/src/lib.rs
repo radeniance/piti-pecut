@@ -280,6 +280,7 @@ fn get_desktop_diagnostics() -> serde_json::Value {
         "uia_found": uia_script.is_file(),
         "skydive_enabled": skydive::SKYDIVE_ENABLED.load(Ordering::Relaxed),
         "skydive_running": skydive::SKYDIVE_RUNNING.load(Ordering::Relaxed),
+        "skydive_planner_mode": skydive::planner_mode_key(skydive::SKYDIVE_PLANNER_MODE.load(Ordering::Relaxed)),
         "workspace_dir": workspace.display().to_string(),
         "ptt_hotkey": ptt_preset_key(mode),
         "ptt_label": ptt_preset_label(mode)
@@ -303,11 +304,100 @@ fn skydive_start(
     skydive::spawn_skydive_run(
         app,
         goal,
-        max_steps.unwrap_or(10),
+        max_steps.unwrap_or(35),
         base,
         secret,
         resolve_workspace_dir(),
+        resolve_agy_binary(),
     )
+}
+
+#[tauri::command]
+fn skydive_set_planner_mode(mode: String) -> Result<String, String> {
+    let parsed = skydive::parse_planner_mode(&mode)
+        .ok_or_else(|| format!("unsupported planner mode: {mode}"))?;
+    skydive::SKYDIVE_PLANNER_MODE.store(parsed, Ordering::SeqCst);
+    Ok(skydive::planner_mode_key(parsed).to_string())
+}
+
+#[tauri::command]
+async fn fetch_brain_memories(brain_url: String, api_secret: String) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/memories", brain_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .get(&endpoint)
+        .header("X-PiNiance-Secret", api_secret)
+        .send()
+        .await
+        .map_err(|e| format!("fetch memories failed: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn delete_brain_memory(brain_url: String, api_secret: String, id: i64) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/memories/{id}", brain_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .delete(&endpoint)
+        .header("X-PiNiance-Secret", api_secret)
+        .send()
+        .await
+        .map_err(|e| format!("delete memory failed: {e}"))?;
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    Ok(body)
+}
+
+#[tauri::command]
+async fn fetch_brain_skills(brain_url: String, api_secret: String) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/skills", brain_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .get(&endpoint)
+        .header("X-PiNiance-Secret", api_secret)
+        .send()
+        .await
+        .map_err(|e| format!("fetch skills failed: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn delete_brain_skill(brain_url: String, api_secret: String, slug: String) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/skills/{slug}", brain_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .delete(&endpoint)
+        .header("X-PiNiance-Secret", api_secret)
+        .send()
+        .await
+        .map_err(|e| format!("delete skill failed: {e}"))?;
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    Ok(body)
+}
+
+#[tauri::command]
+async fn trigger_brain_reflection(
+    brain_url: String,
+    api_secret: String,
+    transcript: Vec<String>,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/api/memory/reflect", brain_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("X-PiNiance-Secret", api_secret)
+        .json(&serde_json::json!({ "transcript": transcript, "force": force }))
+        .send()
+        .await
+        .map_err(|e| format!("reflect failed: {e}"))?;
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    Ok(body)
 }
 
 #[tauri::command]
@@ -997,6 +1087,7 @@ pub fn run() {
                 fit_overlay_to_monitor(&win);
                 hide_overlay_window(&win);
             }
+            skydive::hide_stopbar(app.handle());
 
             // Unified real-time Hold-to-Talk key-state monitor (default: Ctrl+Shift+Space, hot-swappable from Control Center).
             #[cfg(target_os = "windows")]
@@ -1137,7 +1228,13 @@ pub fn run() {
             skydive_start,
             skydive_stop,
             skydive_resolve_confirm,
-            skydive_set_enabled
+            skydive_set_enabled,
+            skydive_set_planner_mode,
+            fetch_brain_memories,
+            delete_brain_memory,
+            fetch_brain_skills,
+            delete_brain_skill,
+            trigger_brain_reflection
         ])
         .run(tauri::generate_context!())
         .expect("error while running PiNiance Tauri desktop");

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/radeniance/piti-pecut/backend/internal/domain"
 	"github.com/radeniance/piti-pecut/backend/internal/escalation"
 	"github.com/radeniance/piti-pecut/backend/internal/googleauth"
+	"github.com/radeniance/piti-pecut/backend/internal/memory"
 	"github.com/radeniance/piti-pecut/backend/internal/voice"
 	"github.com/radeniance/piti-pecut/backend/internal/watcher"
 )
@@ -41,10 +43,13 @@ type Server struct {
 	notifier   TextNotifier
 	engine     *escalation.Engine
 	twilio     *voice.TwilioService
-	hub        *Hub
-	logger     *slog.Logger
-	oauthMu    sync.Mutex
-	oauthState string
+	hub           *Hub
+	skills        *memory.SkillBook
+	logger        *slog.Logger
+	oauthMu       sync.Mutex
+	oauthState    string
+	reflectMu     sync.Mutex
+	lastReflectAt time.Time
 }
 
 func NewServer(
@@ -67,6 +72,7 @@ func NewServer(
 		engine:  engine,
 		twilio:  twilio,
 		hub:     hub,
+		skills:  memory.NewSkillBook(""),
 		logger:  logger,
 	}
 }
@@ -112,6 +118,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/antigravity/report", s.requireSecret(http.HandlerFunc(s.handleAntigravityReport)))
 	mux.Handle("POST /api/skydive/step", s.requireSecret(http.HandlerFunc(s.handleSkyDiveStep)))
 	mux.Handle("POST /api/skydive/report", s.requireSecret(http.HandlerFunc(s.handleSkyDiveReport)))
+	mux.Handle("GET /api/memories", s.requireSecret(http.HandlerFunc(s.handleListMemories)))
+	mux.Handle("POST /api/memories", s.requireSecret(http.HandlerFunc(s.handleUpsertMemory)))
+	mux.Handle("DELETE /api/memories/{id}", s.requireSecret(http.HandlerFunc(s.handleDeleteMemory)))
+	mux.Handle("GET /api/skills", s.requireSecret(http.HandlerFunc(s.handleListSkills)))
+	mux.Handle("DELETE /api/skills/{slug}", s.requireSecret(http.HandlerFunc(s.handleDeleteSkill)))
+	mux.Handle("POST /api/memory/reflect", s.requireSecret(http.HandlerFunc(s.handleReflectMemory)))
 	mux.Handle("POST /api/mobile/announce", s.requireSecret(http.HandlerFunc(s.handleMobileAnnounce)))
 
 	// Serve compiled static PWA directly on Backend port for daily-driver single-process ergonomics.
@@ -194,6 +206,9 @@ func (s *Server) handleGetState(w http.ResponseWriter, r *http.Request) {
 		recentLogs = recentLogs[:40]
 	}
 
+	coreCount, archiveCount, _ := s.store.CountMemories(r.Context())
+	allSkills, _ := s.skills.List()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":         settings,
 		"google_connected": tok != nil,
@@ -204,6 +219,11 @@ func (s *Server) handleGetState(w http.ResponseWriter, r *http.Request) {
 			"sessions_today": sessionsToday,
 			"daily_limit":    20,
 			"context_limit":  131072,
+		},
+		"memory_stats": map[string]any{
+			"core_count":    coreCount,
+			"archive_count": archiveCount,
+			"skills_count":  len(allSkills),
 		},
 		"items":  nonNilSlice(items),
 		"drafts": nonNilSlice(drafts),
@@ -551,7 +571,15 @@ func (s *Server) handleCreateLiveSession(w http.ResponseWriter, r *http.Request)
 	}
 
 	settings, _ := s.store.GetSettings(r.Context())
-	creds, err := s.aiSvc.CreateLiveWebRTCSession(r.Context(), item, req.Mode, settings.VoiceName, settings.PersonaPrompt)
+	coreMemories, _ := s.store.ListMemories(r.Context(), "core", 35)
+	allSkills, _ := s.skills.List()
+	var skillNames []string
+	for _, sk := range allSkills {
+		skillNames = append(skillNames, fmt.Sprintf("- %s (triggers: %s)", sk.Name, strings.Join(sk.Triggers, ", ")))
+	}
+	creds, err := s.aiSvc.CreateLiveWebRTCSessionWithContext(
+		r.Context(), item, req.Mode, settings.VoiceName, settings.PersonaPrompt, coreMemories, strings.Join(skillNames, "\n"),
+	)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -999,6 +1027,46 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"message":       msg,
 		})
 
+	case "save_memory":
+		key, _ := req.Args["key"].(string)
+		key = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(key, " ", "_")))
+		content, _ := req.Args["content"].(string)
+		content = strings.TrimSpace(content)
+		if key == "" || content == "" {
+			writeError(w, http.StatusBadRequest, "key and content are required")
+			return
+		}
+		cat, _ := req.Args["category"].(string)
+		tier, _ := req.Args["tier"].(string)
+		saved, err := s.store.UpsertMemory(r.Context(), domain.UserMemory{
+			Key:        key,
+			Category:   domain.MemoryCategory(strings.ToLower(strings.TrimSpace(cat))),
+			Tier:       domain.MemoryTier(strings.ToLower(strings.TrimSpace(tier))),
+			Content:    content,
+			Confidence: 90,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.store.AppendLog(r.Context(), nil, "MEMORY_SAVED", map[string]any{"key": saved.Key, "tier": saved.Tier})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "memory": saved})
+
+	case "recall_memory":
+		query, _ := req.Args["query"].(string)
+		query = strings.TrimSpace(query)
+		if query == "" {
+			writeError(w, http.StatusBadRequest, "query is required")
+			return
+		}
+		mems, _ := s.store.SearchMemories(r.Context(), query, 8)
+		matchedSkills := s.skills.Match(query, "", 2)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"memories": nonNilSlice(mems),
+			"skills":   nonNilSlice(matchedSkills),
+		})
+
 	case "skydive_gui":
 		goal, _ := req.Args["goal"].(string)
 		goal = strings.TrimSpace(goal)
@@ -1006,11 +1074,11 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "goal is required")
 			return
 		}
-		maxSteps := 10
+		maxSteps := 35
 		if mFloat, ok := req.Args["max_steps"].(float64); ok && int(mFloat) > 0 {
 			maxSteps = int(mFloat)
-			if maxSteps > 15 {
-				maxSteps = 15
+			if maxSteps > 35 {
+				maxSteps = 35
 			}
 		}
 		if !s.hub.HasOnlineAgent() {
@@ -1035,7 +1103,7 @@ func (s *Server) handleLiveToolCall(w http.ResponseWriter, r *http.Request) {
 			"status":    "started",
 			"goal":      goal,
 			"max_steps": maxSteps,
-			"message":   "SkyDive Engine dimulai di laptop Bos (pencet Esc 2x atau gerakin mouse kapan aja untuk stop).",
+			"message":   "SkyDive Engine dimulai di laptop Bos (klik tombol STOP di atas layar atau pencet Esc 2x kapan aja untuk berhenti).",
 		})
 
 	case "delegate_to_antigravity":
@@ -1160,8 +1228,17 @@ func (s *Server) handleSkyDiveStep(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "goal is required")
 		return
 	}
-	if req.MaxSteps <= 0 || req.MaxSteps > 15 {
-		req.MaxSteps = 10
+	if req.MaxSteps <= 0 || req.MaxSteps > 35 {
+		req.MaxSteps = 35
+	}
+
+	// Progressive Disclosure: inject only matching 1-2 skills/*.md playbooks + top workflow memories!
+	matched := s.skills.Match(req.Goal, req.ActiveWindow, 2)
+	req.MatchedSkills = memory.FormatMatchedForPrompt(matched)
+	if coreMems, err := s.store.ListMemories(r.Context(), "core", 15); err == nil {
+		for _, m := range coreMems {
+			req.CoreMemories = append(req.CoreMemories, fmt.Sprintf("- [%s] %s", m.Category, m.Content))
+		}
 	}
 
 	stepCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
@@ -1169,6 +1246,13 @@ func (s *Server) handleSkyDiveStep(w http.ResponseWriter, r *http.Request) {
 
 	decision, err := s.aiSvc.PlanSkyDiveStep(stepCtx, req)
 	if err != nil {
+		if errors.Is(err, ai.ErrAllModelsQuotaExhausted) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":           err.Error(),
+				"quota_exhausted": true,
+			})
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -1178,9 +1262,179 @@ func (s *Server) handleSkyDiveStep(w http.ResponseWriter, r *http.Request) {
 		"step":    req.Step,
 		"action":  decision.Action,
 		"thought": decision.Thought,
+		"model":   decision.ModelUsed,
 		"risky":   decision.Risky,
 	})
 	writeJSON(w, http.StatusOK, decision)
+}
+
+func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	tier := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	var (
+		list []domain.UserMemory
+		err  error
+	)
+	if q != "" {
+		list, err = s.store.SearchMemories(r.Context(), q, 30)
+	} else {
+		list, err = s.store.ListMemories(r.Context(), tier, 100)
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	coreCount, archiveCount, _ := s.store.CountMemories(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"core_count":    coreCount,
+		"archive_count": archiveCount,
+		"memories":      nonNilSlice(list),
+	})
+}
+
+func (s *Server) handleUpsertMemory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key        string `json:"key"`
+		Category   string `json:"category"`
+		Tier       string `json:"tier"`
+		Content    string `json:"content"`
+		Confidence int    `json:"confidence"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(req.Key, " ", "_")))
+	content := strings.TrimSpace(req.Content)
+	if key == "" || content == "" {
+		writeError(w, http.StatusBadRequest, "key and content are required")
+		return
+	}
+	saved, err := s.store.UpsertMemory(r.Context(), domain.UserMemory{
+		Key:        key,
+		Category:   domain.MemoryCategory(strings.ToLower(strings.TrimSpace(req.Category))),
+		Tier:       domain.MemoryTier(strings.ToLower(strings.TrimSpace(req.Tier))),
+		Content:    content,
+		Confidence: req.Confidence,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid memory id")
+		return
+	}
+	if err := s.store.DeleteMemory(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_id": id})
+}
+
+func (s *Server) handleListSkills(w http.ResponseWriter, _ *http.Request) {
+	list, err := s.skills.List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"skills_dir": s.skills.Dir(),
+		"skills":     nonNilSlice(list),
+	})
+}
+
+func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	if err := s.skills.DeleteLearnedSkill(slug); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted_slug": slug})
+}
+
+// handleReflectMemory executes the Hermes-Lite closed learning loop on recent transcripts + audit logs.
+func (s *Server) handleReflectMemory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Transcript []string `json:"transcript"`
+		Force      bool     `json:"force"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	// Debounce automatic background reflections to at most once every 45s unless manually forced.
+	s.reflectMu.Lock()
+	if !req.Force && time.Since(s.lastReflectAt) < 45*time.Second {
+		s.reflectMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "summary": "Reflection debounced."})
+		return
+	}
+	s.lastReflectAt = time.Now()
+	s.reflectMu.Unlock()
+
+	existingCore, _ := s.store.ListMemories(r.Context(), "core", 35)
+	logs, _ := s.store.ListLogs(r.Context(), 15)
+	var logLines []string
+	for _, l := range logs {
+		logLines = append(logLines, fmt.Sprintf("[%s] %s %s", l.CreatedAt.Format("15:04"), l.Action, string(l.Details)))
+	}
+
+	reflectCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	res, err := s.aiSvc.ReflectSession(reflectCtx, ai.ReflectionRequest{
+		Transcript:   req.Transcript,
+		RecentLogs:   logLines,
+		ExistingCore: existingCore,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	savedMemories := 0
+	for _, m := range res.Memories {
+		if _, err := s.store.UpsertMemory(r.Context(), domain.UserMemory{
+			Key:        m.Key,
+			Category:   domain.MemoryCategory(m.Category),
+			Tier:       domain.MemoryTier(m.Tier),
+			Content:    m.Content,
+			Confidence: m.Confidence,
+		}); err == nil {
+			savedMemories++
+		}
+	}
+
+	skillSaved := ""
+	if res.LearnedSkill != nil && strings.TrimSpace(res.LearnedSkill.Slug) != "" && strings.TrimSpace(res.LearnedSkill.Body) != "" {
+		if sk, err := s.skills.UpsertLearnedSkill(
+			res.LearnedSkill.Slug,
+			res.LearnedSkill.Name,
+			res.LearnedSkill.Triggers,
+			res.LearnedSkill.Body,
+		); err == nil {
+			skillSaved = sk.Slug
+		}
+	}
+
+	_ = s.store.AppendLog(r.Context(), nil, "HERMES_REFLECTED", map[string]any{
+		"memories_saved": savedMemories,
+		"skill_saved":    skillSaved,
+		"model":          res.ModelUsed,
+		"summary":        res.Summary,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"memories_saved": savedMemories,
+		"skill_saved":    skillSaved,
+		"model_used":     res.ModelUsed,
+		"summary":        res.Summary,
+	})
 }
 
 // handleSkyDiveReport logs SkyDive run completion/abort summaries and broadcasts a live toast + Telegram report.

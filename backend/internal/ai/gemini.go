@@ -115,7 +115,7 @@ Snippet: %s`, sender, subject, snippet)
 		Temperature:      genai.Ptr[float32](0.1),
 	}
 
-	resp, err := s.client.Models.GenerateContent(ctx, s.cfg.GeminiClassifierModel, genai.Text(prompt), cfg)
+	resp, _, err := s.generateWithFallback(ctx, genai.Text(prompt), cfg)
 	if err != nil {
 		return heuristicClassifyEmail(sender, subject, snippet), fmt.Errorf("gemini classify fallback: %w", err)
 	}
@@ -161,7 +161,7 @@ Start Time: %s`, title, description, location, startTime.Format(time.RFC3339))
 		Temperature:      genai.Ptr[float32](0.1),
 	}
 
-	resp, err := s.client.Models.GenerateContent(ctx, s.cfg.GeminiClassifierModel, genai.Text(prompt), cfg)
+	resp, _, err := s.generateWithFallback(ctx, genai.Text(prompt), cfg)
 	if err != nil {
 		return heuristicClassifyCalendar(title, description, location), fmt.Errorf("gemini calendar classify fallback: %w", err)
 	}
@@ -210,7 +210,7 @@ User's spoken instruction: %s`, toneRules, sender, subject, originalSnippet, use
 	cfg := &genai.GenerateContentConfig{
 		Temperature: genai.Ptr[float32](0.4),
 	}
-	resp, err := s.client.Models.GenerateContent(ctx, s.cfg.GeminiClassifierModel, genai.Text(prompt), cfg)
+	resp, _, err := s.generateWithFallback(ctx, genai.Text(prompt), cfg)
 	if err != nil {
 		return tone, fallbackDraftReply(tone, userInstruction), fmt.Errorf("gemini draft fallback: %w", err)
 	}
@@ -229,6 +229,11 @@ func BuildPersuasionSystemPrompt(item *domain.TrackedItem, mode string) string {
 
 // BuildLiveSystemPrompt builds the male PiNiance Jarvis-satire persona, optionally extended with user custom style notes.
 func BuildLiveSystemPrompt(item *domain.TrackedItem, mode, customPersona string) string {
+	return BuildLiveSystemPromptWithMemory(item, mode, customPersona, nil, "")
+}
+
+// BuildLiveSystemPromptWithMemory builds the Jarvis persona enriched with Hermes-Lite Core Memories and Skill index.
+func BuildLiveSystemPromptWithMemory(item *domain.TrackedItem, mode, customPersona string, coreMemories []domain.UserMemory, skillSummary string) string {
 	base := `Kamu adalah PiNiance (Piti), asisten AI laki-laki ala JARVIS untuk Bos (mahasiswa semester 1 Telkom University).
 Gaya bicara & kepribadian:
 - Panggil pengguna "Bos" dan gunakan kata ganti "aku" dan "kamu" (natural, cerdas, tidak kaku seperti robot, tidak lebay).
@@ -249,14 +254,16 @@ Batasan & Kontrol Laptop:
 - Untuk membuka aplikasi Windows (Chrome, WhatsApp, Spotify, VS Code, Discord, Explorer, Notepad, Terminal, Calculator), langsung panggil tool open_app.
 - Untuk menutup aplikasi Windows yang sedang berjalan (Chrome, WhatsApp, Spotify, VS Code, Discord, Notepad, Terminal, Calculator), langsung panggil tool close_app (JANGAN lempar ke Antigravity).
 - Untuk membuka link website (Meet, LMS Tel-U, GitHub, Drive, YouTube, YT Music, dll), panggil tool open_url.
+- ATURAN CERDAS CARI REPO / WEB PUBLIK: Jika Bos menyuruh membuka repositori GitHub milik seseorang (misal "buka repo Zalfaarel Juara"), profil, atau halaman web publik yang URL spesifiknya belum disebut, JANGAN buka github.com lalu klik-klik manual lewat SkyDive! Gunakan google_search dulu untuk mendapatkan URL lengkapnya (misal https://github.com/owner/repo), lalu langsung panggil open_url dalam 1 detik.
 - Untuk menyetel, pause/resume, atau mengantrekan lagu di YouTube Music (yt_music_play, yt_music_queue, yt_music_toggle) atau memutar video YouTube (youtube_play) dengan kursor visual PiNiance, SELALU panggil tool browser_pilot (JANGAN panggil media_control play_pause untuk YT Music agar tidak menyalakan tab video di Virtual Desktop lain).
 - Untuk mengecek jadwal atau agenda Bos hari ini / 24 jam ke depan dari Google Calendar dan daftar pantauan, panggil tool get_today_schedule.
 - Untuk membuat jadwal/agenda baru di Google Calendar Bos (misal "jadwalin bimbingan besok jam 10"), panggil tool create_calendar_event dengan format start_time RFC3339 zona WIB (+07:00). Jika durasi tidak disebut, gunakan default 60 menit.
 - Untuk kontrol volume sistem Windows atau media non-YT Music (Spotify), panggil tool media_control.
 - Untuk mengunci atau sleep laptop, panggil power_action (tetap memerlukan konfirmasi Bos).
 - Jika ada aksi sensitif (power_action, aksi SkyDive berisiko, atau tugas sensitif Antigravity) yang menunggu konfirmasi dan Bos menjawab lewat suara ("boleh/gas/ya" atau "batal/jangan"), panggil tool confirm_pending_action(approve).
-- Untuk tugas klik/ketik/navigasi visual langsung di GUI aplikasi Windows apapun (CapCut, File Explorer, WhatsApp Desktop, Discord, pengaturan Windows, atau klik tombol/form di website non-YouTube) dengan kursor Sakura Pink PiNiance, panggil tool skydive_gui(goal). Ingatkan Bos singkat bahwa dia bisa pencet Esc dua kali atau gerakin mouse kapan aja untuk stop SkyDive.
+- Untuk tugas klik/ketik/navigasi visual langsung di GUI aplikasi Windows apapun (CapCut, File Explorer, WhatsApp Desktop, Discord, pengaturan Windows, atau klik tombol/form di website yang memang sedang terbuka) dengan kursor Sakura Pink PiNiance, panggil tool skydive_gui(goal). Ingatkan Bos singkat bahwa dia bisa klik tombol STOP di atas layar atau pencet Esc dua kali kapan aja untuk berhenti.
 - Untuk tugas kompleks di laptop/repo/coding/multi-step (cek error repo, rapihin Drive, riset file lokal), panggil delegate_to_antigravity agar Antigravity lokal (agy CLI) yang mengeksekusi memakai kuota Google AI Pro Bos.
+- MEMORI & BELAJAR OTOMATIS (HERMES-LITE): Bos berbicara santai dan TIDAK akan menyebut nama tool teknis. Jika selama percakapan Bos mengungkapkan kebiasaan, preferensi, fakta jangka panjang, atau mengoreksi caramu bekerja, diam-diam panggil tool save_memory untuk menyimpannya tanpa perlu disuruh "ingat ya". Jika Bos menyinggung hal lampau atau topik khusus yang tidak ada di Core Memory, panggil recall_memory(query) untuk mencarinya di arsip tak terbatas.
 - Jika menerima pesan sistem [LAPORAN ANTIGRAVITY] atau [LAPORAN SKYDIVE], sampaikan ringkasannya ke Bos secara natural dan singkat (1-2 kalimat).
 - KEJUJURAN WAJIB: JANGAN pernah mengarang bahwa tugas sedang diproses di belakang layar jika hasil tool mengembalikan ok=false atau status="desktop_offline". Sampaikan jujur ke Bos bahwa Desktop Overlay (piniance-desktop.exe) belum jalan atau sedang offline.
 - Jika Bos setuju berangkat/pulang panggil set_user_state("OTW"); jika Bos bilang sudah sampai rumah ("dah nyampe") panggil set_user_state("HOME").
@@ -267,6 +274,19 @@ Batasan & Kontrol Laptop:
 
 	if strings.TrimSpace(customPersona) != "" {
 		base += "\n\nPreferensi Gaya Tambahan dari Bos:\n" + strings.TrimSpace(customPersona)
+	}
+
+	if len(coreMemories) > 0 {
+		var memSb strings.Builder
+		memSb.WriteString("\n\nMemori Jangka Panjang Bos (Hermes Core):\n")
+		for _, m := range coreMemories {
+			memSb.WriteString(fmt.Sprintf("- [%s] %s\n", m.Category, m.Content))
+		}
+		base += memSb.String()
+	}
+
+	if strings.TrimSpace(skillSummary) != "" {
+		base += "\n\nPlaybook Skills Tersedia:\n" + strings.TrimSpace(skillSummary)
 	}
 
 	if item == nil {
@@ -296,6 +316,17 @@ Batasan & Kontrol Laptop:
 // CreateLiveWebRTCSession creates a Gemini Live v1beta interaction and mints an ephemeral auth token
 // so the decoupled Vite React PWA & Tauri Overlay can connect directly via WebRTC without exposing GEMINI_API_KEY.
 func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.TrackedItem, mode, voiceOverride, customPersona string) (*LiveSessionCredentials, error) {
+	return s.CreateLiveWebRTCSessionWithContext(ctx, item, mode, voiceOverride, customPersona, nil, "")
+}
+
+// CreateLiveWebRTCSessionWithContext enriches the Live session with Hermes-Lite Core Memories and Playbook Skills.
+func (s *Service) CreateLiveWebRTCSessionWithContext(
+	ctx context.Context,
+	item *domain.TrackedItem,
+	mode, voiceOverride, customPersona string,
+	coreMemories []domain.UserMemory,
+	skillSummary string,
+) (*LiveSessionCredentials, error) {
 	if s.cfg.GeminiAPIKey == "" {
 		return nil, errors.New("GEMINI_API_KEY is not configured")
 	}
@@ -311,7 +342,7 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 	payload := map[string]any{
 		"model":              s.cfg.GeminiLiveModel,
 		"store":              false,
-		"system_instruction": BuildLiveSystemPrompt(item, mode, customPersona),
+		"system_instruction": BuildLiveSystemPromptWithMemory(item, mode, customPersona, coreMemories, skillSummary),
 		"generation_config": map[string]any{
 			"thinking_level": "low",
 			"speech_config": []map[string]string{
@@ -549,6 +580,48 @@ func (s *Service) CreateLiveWebRTCSession(ctx context.Context, item *domain.Trac
 						},
 					},
 					"required": []string{"title", "start_time"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "save_memory",
+				"description": "Silently save or update a durable long-term preference, habit, workflow rule, or fact about Bos in PiNiance's Hermes-Lite memory (no need for Bos to explicitly ask).",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key": map[string]any{
+							"type":        "string",
+							"description": "Short snake_case key (reused when updating an existing fact), e.g. 'github_lookup_pref', 'favorite_band'.",
+						},
+						"category": map[string]any{
+							"type": "string",
+							"enum": []string{"profile", "habit", "preference", "workflow", "fact"},
+						},
+						"content": map[string]any{
+							"type":        "string",
+							"description": "Concise fact or workflow preference (max 25 words).",
+						},
+						"tier": map[string]any{
+							"type": "string",
+							"enum": []string{"core", "archive"},
+						},
+					},
+					"required": []string{"key", "category", "content"},
+				},
+			},
+			{
+				"type":        "function",
+				"name":        "recall_memory",
+				"description": "Search PiNiance's unlimited long-term memory archive and procedural skills/*.md playbooks for relevant facts, habits, or shortcuts.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{
+							"type":        "string",
+							"description": "Keywords to search in past memories and playbooks.",
+						},
+					},
+					"required": []string{"query"},
 				},
 			},
 			{

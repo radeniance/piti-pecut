@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/radeniance/piti-pecut/backend/internal/ai"
@@ -49,20 +50,49 @@ func ShouldSkipEmail(labelIDs []string, from, subject string, hasListUnsubscribe
 }
 
 // GmailWatcher polls Primary unread Gmail messages, filters noise, and classifies urgency via Gemini.
+// Tracks evaluated message IDs in memory so each email is classified at most once (zero repeated RPD burn).
 type GmailWatcher struct {
-	auth   *googleauth.Manager
-	store  db.Store
-	aiSvc  *ai.Service
-	logger *slog.Logger
+	auth      *googleauth.Manager
+	store     db.Store
+	aiSvc     *ai.Service
+	logger    *slog.Logger
+	mu        sync.Mutex
+	evaluated map[string]time.Time
 }
 
 func NewGmailWatcher(auth *googleauth.Manager, store db.Store, aiSvc *ai.Service, logger *slog.Logger) *GmailWatcher {
 	return &GmailWatcher{
-		auth:   auth,
-		store:  store,
-		aiSvc:  aiSvc,
-		logger: logger,
+		auth:      auth,
+		store:     store,
+		aiSvc:     aiSvc,
+		logger:    logger,
+		evaluated: make(map[string]time.Time),
 	}
+}
+
+// shouldEvaluate returns true only the first time a Gmail message ID is seen within 48 hours.
+func (w *GmailWatcher) shouldEvaluate(msgID string, now time.Time) bool {
+	if msgID == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.evaluated == nil {
+		w.evaluated = make(map[string]time.Time)
+	}
+	// Prune stale entries (>48h) lazily so map stays tiny.
+	if len(w.evaluated) > 300 {
+		for k, ts := range w.evaluated {
+			if now.Sub(ts) > 48*time.Hour {
+				delete(w.evaluated, k)
+			}
+		}
+	}
+	if seenAt, ok := w.evaluated[msgID]; ok && now.Sub(seenAt) < 48*time.Hour {
+		return false
+	}
+	w.evaluated[msgID] = now
+	return true
 }
 
 func (w *GmailWatcher) PollOnce(ctx context.Context) (int, error) {
@@ -85,7 +115,11 @@ func (w *GmailWatcher) PollOnce(ctx context.Context) (int, error) {
 	}
 
 	tracked := 0
+	now := time.Now()
 	for _, m := range listResp.Messages {
+		if !w.shouldEvaluate(m.Id, now) {
+			continue
+		}
 		msg, err := srv.Users.Messages.Get("me", m.Id).
 			Format("metadata").
 			MetadataHeaders("From", "Subject", "List-Unsubscribe", "Date").

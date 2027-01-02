@@ -1,9 +1,9 @@
-# Product Requirement Document (PRD v7): PiNiance (Pecut Piti)
+# Product Requirement Document (PRD v8): PiNiance (Pecut Piti)
 
 ## 1. Product Overview
-**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Responsive Vite + React PWA (`frontend/`), a Dual-Window Tauri v2 Windows Desktop Suite (`desktop/`), local Google Antigravity (`agy` CLI) delegation, and a native **PiNiance SkyDive Engine** (on-demand Windows GUI computer-use with hybrid UI Automation + `gemini-helium` Vision + full-desktop Sakura Pink cursor + hard safety rails). PiNiance speaks with a male Jarvis-inspired persona (`Puck`), reacts live with procedural 2D facial expressions (`RadenianceRig`), plays crisp audio chimes on alerts, understands Google Calendar events naturally without mandatory tags, controls whitelisted Windows apps/media instantly via live voice, and executes heavy coding tasks asynchronously via local `agy` CLI.
+**PiNiance** (codename: **Pecut Piti**) is a personal, single-user, **Rp0-operational** proactive AI companion combining a Golang Cloud Brain (`backend/`), a Soft Minimalist Responsive Vite + React PWA (`frontend/`), a Multi-Window Tauri v2 Windows Desktop Suite (`desktop/`), local Google Antigravity (`agy` CLI) delegation, a native **PiNiance SkyDive Engine** (hybrid Windows UIA + multi-model Vision cascade with Antigravity Pro fallback + Sakura Pink screen frame + clickable floating `STOP` bar), and a **Hermes-Lite Self-Learning Memory & Playbook Skills** engine (2-tier Core + Unlimited FTS Archive in Supabase, inspectable `skills/*.md`, and silent background reflection).
 
-*(Parked for later phases: Twilio Voice PSTN + WhatsApp `whatsmeow` + 24/7 VPS -> Phase 3B; Wake-on-LAN -> Phase 4.)*
+*(Parked for later phases: Twilio Voice PSTN + WhatsApp `whatsmeow` + 24/7 VPS -> Phase 4A; Wake-on-LAN -> Phase 4B.)*
 
 ---
 
@@ -78,9 +78,11 @@
 - **Phase 2G (Complete — Dual-Window Desktop Control Center + Responsive Web/Mobile Overhaul):**
   - Dual-window Tauri v2 (`control` Technical Monolith native Control Center with Minimize/Maximize/Close-to-Tray + permanent pure click-through `overlay` HUD), cleaned-up 4-item Tray menu, live configurable PTT hotkey engine (default `Ctrl+Shift+Space`, switchable to `Right Alt` / `Ctrl+Alt+Space` / `F9`).
   - Distinct Desktop 2-Column Command Deck vs Mobile One-Handed Bottom-Nav PWA (`frontend/`) + `yt_music_toggle` in `browser-pilot.mjs` to prevent global media key collisions across Virtual Desktops.
-- **Phase 3A (Current — PiNiance SkyDive Engine, Reverse-Engineered from Freefall):**
-  - Native on-demand Windows GUI computer-use (`skydive_gui`) keeping `gemini-live-1` 100% audio-only: pure Win32 `BitBlt` capture + persistent warm Windows UI Automation (`scripts/win-uia.ps1`, password-blacklisted) + decoupled Go Brain `gemini-helium` Vision JSON planner (`POST /api/skydive/step`).
-  - Full-desktop Sakura Pink (`#EE6B98`) cursor + mini PiNiance head + click ripple rendered inside the permanent pure click-through `overlay` window across all Windows desktop apps.
-  - Hard safety rails: `Double-Esc` (<1s) kill switch with stuck-modifier release, "Your Input Wins" human mouse preemption (`>40px`), mandatory `ask_confirm` pause/resume gate for destructive/payment/send/password actions, hard step budget (`max 15`, default `10`), and Control Center SkyDive Deck.
-- **Phase 3B (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
-- **Phase 4 (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.
+- **Phase 3A (Complete — PiNiance SkyDive Engine):**
+  - Native Win32 `BitBlt` capture + warm Windows UI Automation (`scripts/win-uia.ps1`, password-blacklisted) + Go Brain Vision planner + full-desktop Sakura Pink cursor + `Double-Esc` hard kill switch.
+- **Phase 3B (Current — SkyDive Pro Hardening + Hermes-Lite Self-Learning Memory & Skills):**
+  - Plug `GmailWatcher` evaluated-ID cache leak (zero repeated 90s AI calls) + multi-model cascade (`gemini-3.5-flash-lite` -> `gemini-helium` -> `gemini-3.1-flash-lite`) + automatic **`agy.exe` Google AI Pro fallback** for SkyDive so 429 walls never break runs.
+  - Antigravity-style SkyDive UX: remove accidental mouse-move auto-cancel & confusing `Max Steps` UI slider, add 3px Sakura Pink active desktop frame + dedicated clickable top-center floating **`⏹ STOP SKYDIVE (Esc×2)`** window (`stopbar`), and prioritize `google_search` + `open_url` for public web/GitHub repo lookups.
+  - Hermes-Lite 2-Tier Memory (`user_memories`: bounded top-35 `core` + unlimited Postgres FTS `archive` via `recall_memory`/`save_memory`), inspectable progressive-disclosure playbooks (`skills/*.md`), silent Background Reflection Learning Loop (`POST /api/memory/reflect`), and Memory & Skills Inspector UI.
+- **Phase 4A (Deferred — Optional Paid / Unofficial):** Twilio Outbound PSTN Escalation Call + WhatsApp `whatsmeow` + 24/7 VPS deployment.
+- **Phase 4B (Future / Hardware-Network):** Wake-on-LAN (WoL) remote laptop wake-up via router/ESP32 magic packet.

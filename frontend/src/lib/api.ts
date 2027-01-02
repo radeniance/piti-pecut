@@ -153,6 +153,12 @@ export const brainApi = {
       body: JSON.stringify({ name, args }),
     }),
 
+  reflectSession: (transcript: string[], force = false) =>
+    request<{ ok: boolean; memories_saved?: number; summary?: string }>('/api/memory/reflect', {
+      method: 'POST',
+      body: JSON.stringify({ transcript, force }),
+    }),
+
   buildWebSocketUrl: () => {
     const { baseUrl, secret } = getApiConfig();
     const wsBase = baseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');

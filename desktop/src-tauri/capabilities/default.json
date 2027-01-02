@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for PiNiance Control Center and pure click-through Overlay",
-  "windows": ["overlay", "control"],
+  "windows": ["overlay", "control", "stopbar"],
   "permissions": [
     "core:default",
     "core:window:allow-set-ignore-cursor-events"

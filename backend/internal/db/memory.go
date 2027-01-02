@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,16 +13,19 @@ import (
 
 // MemoryStore is a concurrency-safe in-memory Store for unit tests and local dev without Supabase.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	settings     domain.UserSettings
-	tokens       map[string]domain.OAuthToken
-	items        map[int64]domain.TrackedItem
-	itemsByExtID map[string]int64
-	drafts       map[int64]domain.DraftReply
-	logs         []domain.EscalationLog
-	nextItemID   int64
-	nextDraftID  int64
-	nextLogID    int64
+	mu            sync.RWMutex
+	settings      domain.UserSettings
+	tokens        map[string]domain.OAuthToken
+	items         map[int64]domain.TrackedItem
+	itemsByExtID  map[string]int64
+	drafts        map[int64]domain.DraftReply
+	logs          []domain.EscalationLog
+	memories      map[int64]domain.UserMemory
+	memoriesByKey map[string]int64
+	nextItemID    int64
+	nextDraftID   int64
+	nextLogID     int64
+	nextMemoryID  int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -37,13 +41,16 @@ func NewMemoryStore() *MemoryStore {
 			PersonaPrompt:   "",
 			UpdatedAt:       time.Now(),
 		},
-		tokens:       make(map[string]domain.OAuthToken),
-		items:        make(map[int64]domain.TrackedItem),
-		itemsByExtID: make(map[string]int64),
-		drafts:       make(map[int64]domain.DraftReply),
-		nextItemID:   1,
-		nextDraftID:  1,
-		nextLogID:    1,
+		tokens:        make(map[string]domain.OAuthToken),
+		items:         make(map[int64]domain.TrackedItem),
+		itemsByExtID:  make(map[string]int64),
+		drafts:        make(map[int64]domain.DraftReply),
+		memories:      make(map[int64]domain.UserMemory),
+		memoriesByKey: make(map[string]int64),
+		nextItemID:    1,
+		nextDraftID:   1,
+		nextLogID:     1,
+		nextMemoryID:  1,
 	}
 }
 
@@ -324,4 +331,159 @@ func (m *MemoryStore) ListLogs(_ context.Context, limit int) ([]domain.Escalatio
 		out = append(out, m.logs[i])
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) UpsertMemory(_ context.Context, mem domain.UserMemory) (domain.UserMemory, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if mem.Tier == "" {
+		mem.Tier = domain.MemoryTierCore
+	}
+	if mem.Category == "" {
+		mem.Category = domain.MemoryCategoryFact
+	}
+	if mem.Confidence <= 0 || mem.Confidence > 100 {
+		mem.Confidence = 80
+	}
+
+	var saved domain.UserMemory
+	if existingID, ok := m.memoriesByKey[mem.Key]; ok {
+		cur := m.memories[existingID]
+		cur.Tier = mem.Tier
+		cur.Category = mem.Category
+		cur.Content = mem.Content
+		if mem.Confidence > cur.Confidence {
+			cur.Confidence = mem.Confidence
+		}
+		cur.UseCount++
+		cur.UpdatedAt = now
+		m.memories[existingID] = cur
+		saved = cur
+	} else {
+		mem.ID = m.nextMemoryID
+		m.nextMemoryID++
+		mem.UseCount = 1
+		mem.CreatedAt = now
+		mem.UpdatedAt = now
+		m.memories[mem.ID] = mem
+		m.memoriesByKey[mem.Key] = mem.ID
+		saved = mem
+	}
+
+	// Demote least-used oldest core memories into unlimited archive when core > maxCoreMemories.
+	if saved.Tier == domain.MemoryTierCore {
+		var cores []domain.UserMemory
+		for _, item := range m.memories {
+			if item.Tier == domain.MemoryTierCore {
+				cores = append(cores, item)
+			}
+		}
+		if len(cores) > maxCoreMemories {
+			sort.Slice(cores, func(i, j int) bool {
+				if cores[i].UseCount != cores[j].UseCount {
+					return cores[i].UseCount > cores[j].UseCount
+				}
+				return cores[i].UpdatedAt.After(cores[j].UpdatedAt)
+			})
+			for _, demote := range cores[maxCoreMemories:] {
+				demote.Tier = domain.MemoryTierArchive
+				demote.UpdatedAt = now
+				m.memories[demote.ID] = demote
+			}
+		}
+	}
+	return saved, nil
+}
+
+func (m *MemoryStore) ListMemories(_ context.Context, tier string, limit int) ([]domain.UserMemory, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []domain.UserMemory
+	for _, item := range m.memories {
+		if (tier == "core" || tier == "archive") && string(item.Tier) != tier {
+			continue
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Tier != out[j].Tier {
+			return out[i].Tier == domain.MemoryTierCore
+		}
+		if out[i].UseCount != out[j].UseCount {
+			return out[i].UseCount > out[j].UseCount
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) SearchMemories(_ context.Context, query string, limit int) ([]domain.UserMemory, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 8
+	}
+	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	type hit struct {
+		mem   domain.UserMemory
+		score int
+	}
+	var hits []hit
+	for _, item := range m.memories {
+		hay := strings.ToLower(item.Key + " " + string(item.Category) + " " + item.Content)
+		sc := 0
+		for _, t := range terms {
+			if strings.Contains(hay, t) {
+				sc += 2
+			}
+		}
+		if sc > 0 {
+			hits = append(hits, hit{mem: item, score: sc})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].mem.UseCount > hits[j].mem.UseCount
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	out := make([]domain.UserMemory, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.mem)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteMemory(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if item, ok := m.memories[id]; ok {
+		delete(m.memoriesByKey, item.Key)
+		delete(m.memories, id)
+	}
+	return nil
+}
+
+func (m *MemoryStore) CountMemories(_ context.Context) (int, int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	core, archive := 0, 0
+	for _, item := range m.memories {
+		if item.Tier == domain.MemoryTierCore {
+			core++
+		} else {
+			archive++
+		}
+	}
+	return core, archive, nil
 }
